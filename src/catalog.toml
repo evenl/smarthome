@@ -1,0 +1,405 @@
+# Built-in device catalog: vendor + model -> device type and its values.
+#
+# kind:   light, dimmer, switch, plug, fan, motion, climate, contact, remote,
+#         repeater, unknown
+# vendor: optional; entries without vendor match the model from any vendor.
+#
+# Each entry may list the device's values (see README "Device models"):
+#   key     property key as shown in the app (e.g. ENERGY.Power, relay/0)
+#   type    bool | number | enum | text
+#   access  read (default) | write | readwrite
+#   number: unit, min, max     enum: values     bool: true_value, false_value
+#   history = false   don't store changes of this value (e.g. signal strength)
+#
+# Add your own entries (or override these) in catalog.toml next to smarthome.toml.
+# The Zigbee entries were generated from Zigbee2MQTT's device definitions.
+
+
+# ----- Aqara (Zigbee2MQTT) -----
+
+[[device]]
+vendor = "Aqara"
+model = "WXKG11LM"
+kind = "remote"
+name = "Aqara wireless mini switch"
+value = [
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100, description = "Remaining battery in %, can take up to 24 hours before reported" },
+  { key = "voltage", type = "number", unit = "mV", description = "Voltage of the battery in millivolts" },
+  { key = "device_temperature", type = "number", unit = "°C", description = "Temperature of the device" },
+  { key = "power_outage_count", type = "number", description = "Number of power outages (since last pairing)" },
+  { key = "action", type = "enum", values = ["single", "double", "triple", "quadruple", "hold", "release"], description = "Triggered action (e.g. a button click)" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+[[device]]
+vendor = "Aqara"
+model = "WSDCGQ11LM"
+kind = "climate"
+name = "Aqara temperature & humidity sensor"
+value = [
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100, description = "Remaining battery in %, can take up to 24 hours before reported" },
+  { key = "temperature", type = "number", unit = "°C", description = "Measured temperature value" },
+  { key = "humidity", type = "number", unit = "%", description = "Measured relative humidity" },
+  { key = "pressure", type = "number", unit = "hPa", description = "The measured atmospheric pressure" },
+  { key = "voltage", type = "number", unit = "mV", description = "Voltage of the battery in millivolts" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+  { key = "power_outage_count", type = "number", description = "Number of power outages" },
+]
+
+[[device]]
+vendor = "Aqara"
+model = "RTCGQ11LM"
+kind = "motion"
+name = "Aqara motion sensor"
+value = [
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100, description = "Remaining battery in %, can take up to 24 hours before reported" },
+  { key = "occupancy", type = "bool", description = "Indicates whether the device detected occupancy" },
+  { key = "device_temperature", type = "number", unit = "°C", description = "Temperature of the device" },
+  { key = "voltage", type = "number", unit = "mV", description = "Voltage of the battery in millivolts" },
+  { key = "illuminance", type = "number", unit = "lx", description = "Measured illuminance in lux" },
+  { key = "power_outage_count", type = "number", description = "Number of power outages" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+# ----- Philips (Zigbee2MQTT) -----
+
+[[device]]
+vendor = "Philips"
+model = "9290012607"
+kind = "motion"
+name = "Hue motion sensor"
+value = [
+  { key = "temperature", type = "number", unit = "°C", description = "Measured temperature value" },
+  { key = "occupancy", type = "bool", description = "Indicates whether the device detected occupancy" },
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100, description = "Remaining battery in %, can take up to 24 hours before reported" },
+  { key = "illuminance_lux", type = "number", unit = "lx", description = "Measured illuminance in lux" },
+  { key = "illuminance", type = "number", description = "Raw measured illuminance" },
+  { key = "motion_sensitivity", type = "enum", values = ["low", "medium", "high"], access = "readwrite", description = "Select motion sensitivity to use" },
+  { key = "led_indication", type = "bool", access = "readwrite", description = "Blink green LED on motion detection" },
+  { key = "occupancy_timeout", type = "number", unit = "s", min = 0, max = 65535, access = "readwrite" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+[[device]]
+vendor = "Philips"
+model = "8718696449691"
+kind = "light"
+name = "Hue White A60 bulb"
+value = [
+  { key = "state", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite", description = "On/off state of this light" },
+  { key = "brightness", type = "number", min = 0, max = 254, access = "readwrite", description = "Brightness of this light" },
+  { key = "power_on_behavior", type = "enum", values = ["off", "on", "toggle", "previous"], access = "readwrite" },
+  { key = "effect", type = "enum", values = ["blink", "breathe", "okay", "channel_change", "candle", "finish_effect", "stop_effect", "stop_hue_effect"], access = "write" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+[[device]]
+vendor = "Philips"
+model = "929002398602"
+kind = "remote"
+name = "Hue dimmer switch"
+value = [
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100, description = "Remaining battery in %, can take up to 24 hours before reported" },
+  { key = "action", type = "enum", values = ["on_press", "on_hold", "on_press_release", "on_hold_release", "off_press", "off_hold", "off_press_release", "off_hold_release", "up_press", "up_hold", "up_press_release", "up_hold_release", "down_press", "down_hold", "down_press_release", "down_hold_release", "recall_0", "recall_1"], description = "Triggered action (e.g. a button click)" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+[[device]]
+vendor = "Philips"
+model = "929003050601"
+kind = "plug"
+name = "Hue smart plug"
+value = [
+  { key = "state", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite", description = "On/off state of the switch" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+# ----- IKEA (Zigbee2MQTT) -----
+
+[[device]]
+vendor = "IKEA"
+model = "E1525/E1745"
+kind = "motion"
+name = "TRADFRI motion sensor"
+value = [
+  { key = "occupancy", type = "bool", description = "Indicates whether the device detected occupancy" },
+  { key = "illuminance_above_threshold", type = "bool" },
+  { key = "requested_brightness_level", type = "number", min = 76, max = 254 },
+  { key = "requested_brightness_percent", type = "number", min = 30, max = 100 },
+  { key = "identify", type = "enum", values = ["identify"], access = "write" },
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100, description = "Remaining battery in %" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+[[device]]
+vendor = "IKEA"
+model = "E1746"
+kind = "repeater"
+name = "TRADFRI signal repeater"
+value = [
+  { key = "identify", type = "enum", values = ["identify"], access = "write", description = "Initiate device identification" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+[[device]]
+vendor = "IKEA"
+model = "LED2003G10"
+kind = "light"
+name = "TRADFRI bulb E26/27, white spectrum"
+value = [
+  { key = "state", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite", description = "On/off state of this light" },
+  { key = "brightness", type = "number", min = 0, max = 254, access = "readwrite", description = "Brightness of this light" },
+  { key = "color_temp", type = "number", unit = "mired", min = 250, max = 454, access = "readwrite", description = "Color temperature of this light" },
+  { key = "color_temp_startup", type = "number", unit = "mired", min = 250, max = 454, access = "readwrite", description = "Color temperature after cold power on of this light" },
+  { key = "effect", type = "enum", values = ["blink", "breathe", "okay", "channel_change", "finish_effect", "stop_effect"], access = "write" },
+  { key = "power_on_behavior", type = "enum", values = ["off", "on", "toggle", "previous"], access = "readwrite" },
+  { key = "identify", type = "enum", values = ["identify"], access = "write", description = "Initiate device identification" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+]
+
+# ----- Other Zigbee devices (not on this network yet) -----
+
+[[device]]
+vendor = "Aqara"
+model = "MCCGQ11LM"
+kind = "contact"
+name = "Aqara door & window sensor"
+value = [
+  { key = "contact", type = "bool", description = "false = open, true = closed" },
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100 },
+  { key = "voltage", type = "number", unit = "mV" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255 },
+]
+
+[[device]]
+vendor = "Philips"
+model = "324131092621"
+kind = "remote"
+name = "Hue dimmer switch"
+value = [
+  { key = "action", type = "enum", values = ["on_press", "on_hold", "on_press_release", "on_hold_release", "off_press", "off_hold", "off_press_release", "off_hold_release", "up_press", "up_hold", "up_press_release", "up_hold_release", "down_press", "down_hold", "down_press_release", "down_hold_release"] },
+  { key = "battery", type = "number", unit = "%", min = 0, max = 100 },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255 },
+]
+
+[[device]]
+vendor = "IKEA"
+model = "E1603/E1702/E1708"
+kind = "plug"
+name = "TRADFRI control outlet"
+value = [
+  { key = "state", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite" },
+  { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255 },
+]
+
+# ----- Shelly Gen1 (model from shellies/<model>-<id>) -----
+# Energy counters are in watt-minutes.
+
+[[device]]
+vendor = "Shelly"
+model = "shelly1"
+kind = "switch"
+name = "Shelly 1"
+value = [
+  { key = "relay/0", type = "bool", true_value = "on", false_value = "off", access = "readwrite", description = "Relay state" },
+  { key = "input/0", type = "bool", description = "Switch input" },
+  { key = "event", type = "text", description = "Last input event (S = short, L = long press)" },
+  { key = "event_cnt", type = "number", min = 0, description = "Input event counter" },
+  { key = "online", type = "bool" },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shelly1pm"
+kind = "switch"
+name = "Shelly 1PM"
+value = [
+  { key = "relay/0", type = "bool", true_value = "on", false_value = "off", access = "readwrite", description = "Relay state" },
+  { key = "relay/0/power", type = "number", unit = "W", min = 0 },
+  { key = "relay/0/energy", type = "number", unit = "Wmin", min = 0 },
+  { key = "input/0", type = "bool", description = "Switch input" },
+  { key = "temperature", type = "number", unit = "°C", description = "Internal temperature" },
+  { key = "temperature_f", type = "number", unit = "°F", description = "Internal temperature" },
+  { key = "overtemperature", type = "bool" },
+  { key = "temperature_status", type = "enum", values = ["Normal", "High", "Very High"] },
+  { key = "online", type = "bool" },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellyswitch25"
+kind = "switch"
+name = "Shelly 2.5"
+value = [
+  { key = "relay/0", type = "bool", true_value = "on", false_value = "off", access = "readwrite" },
+  { key = "relay/1", type = "bool", true_value = "on", false_value = "off", access = "readwrite" },
+  { key = "relay/0/power", type = "number", unit = "W", min = 0 },
+  { key = "relay/1/power", type = "number", unit = "W", min = 0 },
+  { key = "input/0", type = "bool" },
+  { key = "input/1", type = "bool" },
+  { key = "temperature", type = "number", unit = "°C" },
+  { key = "online", type = "bool" },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellydimmer"
+kind = "dimmer"
+name = "Shelly Dimmer"
+value = [
+  { key = "light/0", type = "bool", true_value = "on", false_value = "off", access = "readwrite" },
+  { key = "brightness", type = "number", unit = "%", min = 0, max = 100, access = "readwrite" },
+  { key = "light/0/power", type = "number", unit = "W", min = 0 },
+  { key = "online", type = "bool" },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellydimmer2"
+kind = "dimmer"
+name = "Shelly Dimmer 2"
+value = [
+  { key = "light/0", type = "bool", true_value = "on", false_value = "off", access = "readwrite", description = "Light state" },
+  { key = "ison", type = "bool", description = "Light state (from status)" },
+  { key = "brightness", type = "number", unit = "%", min = 0, max = 100, access = "readwrite" },
+  { key = "light/0/power", type = "number", unit = "W", min = 0 },
+  { key = "light/0/energy", type = "number", unit = "Wmin", min = 0 },
+  { key = "input/0", type = "bool" },
+  { key = "input/1", type = "bool" },
+  { key = "mode", type = "enum", values = ["white", "color"] },
+  { key = "source", type = "text", description = "What caused the last change" },
+  { key = "transition", type = "number", unit = "ms", min = 0 },
+  { key = "has_timer", type = "bool" },
+  { key = "timer_started", type = "number", min = 0, description = "Unix time the timer started" },
+  { key = "timer_duration", type = "number", unit = "s", min = 0 },
+  { key = "timer_remaining", type = "number", unit = "s", min = 0 },
+  { key = "temperature", type = "number", unit = "°C", description = "Internal temperature" },
+  { key = "temperature_f", type = "number", unit = "°F", description = "Internal temperature" },
+  { key = "overtemperature", type = "bool" },
+  { key = "overpower", type = "bool" },
+  { key = "loaderror", type = "bool" },
+  { key = "online", type = "bool" },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellyplug"
+kind = "plug"
+name = "Shelly Plug"
+value = [
+  { key = "relay/0", type = "bool", true_value = "on", false_value = "off", access = "readwrite" },
+  { key = "relay/0/power", type = "number", unit = "W", min = 0 },
+  { key = "relay/0/energy", type = "number", unit = "Wmin", min = 0 },
+  { key = "online", type = "bool" },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellyplug-s"
+kind = "plug"
+name = "Shelly Plug S"
+value = [
+  { key = "relay/0", type = "bool", true_value = "on", false_value = "off", access = "readwrite" },
+  { key = "relay/0/power", type = "number", unit = "W", min = 0 },
+  { key = "relay/0/energy", type = "number", unit = "Wmin", min = 0 },
+  { key = "temperature", type = "number", unit = "°C" },
+  { key = "overtemperature", type = "bool" },
+  { key = "online", type = "bool" },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellyht"
+kind = "climate"
+name = "Shelly H&T"
+value = [
+  { key = "sensor/temperature", type = "number", unit = "°C" },
+  { key = "sensor/humidity", type = "number", unit = "%", min = 0, max = 100 },
+  { key = "sensor/battery", type = "number", unit = "%", min = 0, max = 100 },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellydw2"
+kind = "contact"
+name = "Shelly Door/Window 2"
+value = [
+  { key = "sensor/state", type = "enum", values = ["open", "close"] },
+  { key = "sensor/lux", type = "number", unit = "lx", min = 0 },
+  { key = "sensor/tilt", type = "number", unit = "°" },
+  { key = "sensor/battery", type = "number", unit = "%", min = 0, max = 100 },
+]
+
+[[device]]
+vendor = "Shelly"
+model = "shellymotionsensor"
+kind = "motion"
+name = "Shelly Motion"
+
+# ----- Tasmota (model is the Tasmota module name) -----
+
+[[device]]
+model = "Sonoff iFan03"
+kind = "fan"
+name = "Sonoff iFan03 ceiling fan controller"
+value = [
+  { key = "FanSpeed", type = "number", min = 0, max = 3, access = "readwrite", description = "0 = off, 1-3 = speed" },
+  { key = "POWER1", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite", description = "Light" },
+  { key = "LWT", type = "enum", values = ["Online", "Offline"] },
+  { key = "Wifi.RSSI", type = "number", unit = "%", min = 0, max = 100 },
+  { key = "Uptime", type = "text" },
+]
+
+[[device]]
+model = "Sonoff iFan02"
+kind = "fan"
+name = "Sonoff iFan02 ceiling fan controller"
+value = [
+  { key = "FanSpeed", type = "number", min = 0, max = 3, access = "readwrite", description = "0 = off, 1-3 = speed" },
+  { key = "POWER1", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite", description = "Light" },
+  { key = "LWT", type = "enum", values = ["Online", "Offline"] },
+  { key = "Wifi.RSSI", type = "number", unit = "%", min = 0, max = 100 },
+]
+
+[[device]]
+model = "Sonoff Basic"
+kind = "switch"
+name = "Sonoff Basic"
+value = [
+  { key = "POWER", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite" },
+  { key = "LWT", type = "enum", values = ["Online", "Offline"] },
+  { key = "Wifi.RSSI", type = "number", unit = "%", min = 0, max = 100 },
+]
+
+[[device]]
+model = "Sonoff Mini"
+kind = "switch"
+name = "Sonoff Mini"
+value = [
+  { key = "POWER", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite" },
+  { key = "LWT", type = "enum", values = ["Online", "Offline"] },
+  { key = "Wifi.RSSI", type = "number", unit = "%", min = 0, max = 100 },
+]
+
+[[device]]
+model = "Sonoff Pow R2"
+kind = "switch"
+name = "Sonoff Pow R2"
+value = [
+  { key = "POWER", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite" },
+  { key = "ENERGY.Power", type = "number", unit = "W", min = 0 },
+  { key = "ENERGY.Voltage", type = "number", unit = "V" },
+  { key = "ENERGY.Current", type = "number", unit = "A" },
+  { key = "ENERGY.Total", type = "number", unit = "kWh" },
+  { key = "LWT", type = "enum", values = ["Online", "Offline"] },
+]
+
+[[device]]
+model = "Sonoff S2X"
+kind = "plug"
+name = "Sonoff S20/S26 plug"
+value = [
+  { key = "POWER", type = "bool", true_value = "ON", false_value = "OFF", access = "readwrite" },
+  { key = "LWT", type = "enum", values = ["Online", "Offline"] },
+  { key = "Wifi.RSSI", type = "number", unit = "%", min = 0, max = 100 },
+]

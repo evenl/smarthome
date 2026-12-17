@@ -1,0 +1,17 @@
+/target
+# Local config (may contain MQTT credentials) and saved device list
+/smarthome.toml
+/devices.toml
+/devices.toml.bak
+/history.db
+/history.db-*
+/smarthome.sock
+/battery_profiles.toml
+/battery_profiles.rhai
+/automations.rhai
+/variables.toml
+/automation_state.toml
+/tui_state.toml
+/scripts/
+/notifications.log
+/notifications.log.1

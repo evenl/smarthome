@@ -1,0 +1,2604 @@
+//! Automations: rules written in Rhai, in the `.rhai` files of the
+//! automations folder (`scripts/automation`). Each rule declares its inputs
+//! (device values, the state of other rules, variables) and a `when`
+//! condition over them, so the app knows what is connected to what and can
+//! draw it. A rule that is on can raise a notification, and rules can set
+//! variables (also settable by the user) that other rules read.
+//!
+//! Each file is compiled on its own ([`FileRules`]); [`RuleSet::link`] puts
+//! the files together. Rule names are shared by all files, so rules can use
+//! each other across files. Variables and enumeration types belong to their
+//! file unless declared with `global: true`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rhai::{AST, Array, Dynamic, Engine, FnPtr, Map, Module, Scope};
+use serde::{Deserialize, Serialize};
+
+use crate::log::Level;
+use crate::node::Value;
+
+/// Written as `examples.rhai` when the automations folder doesn't exist yet.
+pub const STARTER_AUTOMATIONS: &str = include_str!("automations.rhai");
+
+/// Most script operations allowed for loading a file or one evaluation.
+const MAX_OPERATIONS: u64 = 200_000;
+
+/// Where an input of a rule comes from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum InputSource {
+    /// A value of a device: `device` as written in the script
+    /// (`Location/Name`, `Name` or a device ID).
+    Value { device: String, key: String },
+    /// Whether another rule is on.
+    Rule(String),
+    /// A variable, by its ID (see [`VariableInfo::id`]).
+    Variable(String),
+    /// The local time, to the minute ("2026-12-15 22:14"); scripts see a
+    /// map with the hour, weekday, sun, ... (see [`clock_map`]).
+    Clock,
+}
+
+impl InputSource {
+    /// How it is shown, e.g. "Kitchen/Freezer · temperature".
+    pub fn label(&self) -> String {
+        match self {
+            InputSource::Value { device, key } => format!("{device} · {key}"),
+            InputSource::Rule(name) => name.clone(),
+            InputSource::Variable(id) => format!("variable {}", variable_name(id)),
+            InputSource::Clock => "clock".into(),
+        }
+    }
+}
+
+/// The name part of a variable ID.
+pub fn variable_name(id: &str) -> &str {
+    id.split_once("::").map_or(id, |(_, name)| name)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleInput {
+    /// The name the `when` function knows it by, e.g. `temp`.
+    pub name: String,
+    pub source: InputSource,
+}
+
+/// What a frontend knows about a rule: what it is connected to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleInfo {
+    pub name: String,
+    /// The file it is defined in, e.g. `kitchen.rhai`.
+    #[serde(default)]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub inputs: Vec<RuleInput>,
+    /// Whether it raises a notification while on...
+    pub notifies: bool,
+    /// ...and its level.
+    #[serde(default)]
+    pub level: Level,
+    /// How long (ms) the condition must hold before the rule turns on...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_on: Option<i64>,
+    /// ...and how long the rule stays on after the condition stops holding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_off: Option<i64>,
+    /// While on, the notification is raised again this often (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<i64>,
+    /// Whether a `reset` function restarts its timer.
+    #[serde(default)]
+    pub resets: bool,
+    /// The variables (IDs) it sets when it turns on...
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets_on: Vec<String>,
+    /// ...and when it turns off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets_off: Vec<String>,
+    /// The devices it drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<ControlInfo>,
+    /// The commands it sends when it turns on, and off (as shown).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends_off: Vec<String>,
+}
+
+/// A device a rule drives: `key` is set to `on` when the rule turns on and
+/// to `off` when it turns off (either may be missing).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlInfo {
+    /// As written: "Location/Name", a name or a device ID.
+    pub device: String,
+    pub key: String,
+    pub on: Option<Value>,
+    pub off: Option<Value>,
+}
+
+/// A command worked out and ready to go to a device.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outgoing {
+    /// Set a device's value (`device` as written in the script).
+    Device {
+        device: String,
+        key: String,
+        value: Value,
+    },
+    /// Publish an MQTT message.
+    Publish { topic: String, payload: String },
+}
+
+impl Outgoing {
+    /// For the log, e.g. "Hall/Lamp state = ON".
+    pub fn label(&self) -> String {
+        match self {
+            Outgoing::Device { device, key, value } => format!("{device} {key} = {value}"),
+            Outgoing::Publish { topic, payload } => format!("{topic} ← {payload}"),
+        }
+    }
+}
+
+/// A command as written in a script: its value may be a function of the
+/// inputs.
+#[derive(Clone)]
+enum CommandDecl {
+    Device {
+        device: String,
+        key: String,
+        value: CommandValue,
+    },
+    Publish {
+        topic: String,
+        payload: CommandValue,
+    },
+}
+
+#[derive(Clone)]
+enum CommandValue {
+    Fixed(Dynamic),
+    Script(FnPtr),
+}
+
+impl CommandDecl {
+    /// As shown on the Automations screen, e.g. "Hall/Fan state = TOGGLE".
+    fn label(&self) -> String {
+        let value = |v: &CommandValue| match v {
+            CommandValue::Fixed(d) => d.to_string(),
+            CommandValue::Script(_) => "(worked out)".into(),
+        };
+        match self {
+            CommandDecl::Device {
+                device,
+                key,
+                value: v,
+            } => {
+                format!("{device} {key} = {}", value(v))
+            }
+            CommandDecl::Publish { topic, payload } => {
+                format!("publish {topic} {}", value(payload))
+            }
+        }
+    }
+}
+
+/// What a frontend knows about a trigger: it fires when one of its `on`
+/// inputs changes (and its `when` filter agrees), and then acts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerInfo {
+    pub name: String,
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub inputs: Vec<RuleInput>,
+    /// The names of the inputs whose changes fire it.
+    pub on: Vec<String>,
+    /// Whether a `when` function filters the changes.
+    pub filtered: bool,
+    /// Whether it raises a notification when it fires...
+    pub notifies: bool,
+    /// ...and its level.
+    #[serde(default)]
+    pub level: Level,
+    /// The variables (IDs) it sets when it fires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
+    /// The rules whose timers it restarts when it fires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restarts: Vec<String>,
+    /// The commands it sends when it fires (as shown).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<String>,
+}
+
+/// The state of a trigger, kept by the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerState {
+    pub name: String,
+    /// The value of each input (as in [`TriggerInfo::inputs`]), as last seen.
+    pub inputs: Vec<Option<Value>>,
+    /// How often it fired since the daemon started...
+    pub count: u64,
+    /// ...and when last (unix ms).
+    pub fired: Option<i64>,
+    /// Why it can't run now (e.g. a device that isn't there)...
+    pub error: Option<String>,
+    /// ...and why its last firing failed (its when, notify or set).
+    pub failed: Option<String>,
+    /// The text of its last notification.
+    pub notice: Option<String>,
+}
+
+/// An enumeration type: a variable of it holds one of `values`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Enumeration {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
+/// A variable of the automations: declared in a file, set by rules or by
+/// the user, read by rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariableInfo {
+    /// How rules and the saved values know it: the name of a global
+    /// variable, `file::name` for a file's own.
+    pub id: String,
+    pub name: String,
+    /// The file it belongs to; `None` for a global variable.
+    pub file: Option<String>,
+    /// The file declaring it.
+    pub declared_in: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Its value until it is set; also gives its type (number, true/false
+    /// or text).
+    pub initial: Value,
+    /// For a variable of an enumeration type: the type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enumeration: Option<Enumeration>,
+    /// For a number: the range it must be in...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// ...and how much ←→ change it on the Automations screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+}
+
+/// A number as shown, e.g. "5" or "2.5".
+fn number_text(n: f64) -> String {
+    Value::Number(n).to_string()
+}
+
+impl VariableInfo {
+    /// Whether the variable can hold `value`.
+    pub fn check(&self, value: &Value) -> Result<(), String> {
+        if !same_kind(value, &self.initial) {
+            return Err(format!(
+                "{} holds {}, not {}",
+                self.name,
+                kind_name(&self.initial),
+                kind_name(value)
+            ));
+        }
+        if let (Some(e), Value::Text(t)) = (&self.enumeration, value)
+            && !e.values.contains(t)
+        {
+            return Err(format!(
+                "{} is a {}: one of {}, not \"{t}\"",
+                self.name,
+                e.name,
+                e.values.join(", ")
+            ));
+        }
+        if let Value::Number(n) = value
+            && (self.min.is_some_and(|min| *n < min) || self.max.is_some_and(|max| *n > max))
+        {
+            return Err(format!(
+                "{} must be {}, not {}",
+                self.name,
+                self.range_text(),
+                number_text(*n)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The range of a number, e.g. "from 0 to 100" or "at least 0".
+    fn range_text(&self) -> String {
+        match (self.min, self.max) {
+            (Some(min), Some(max)) => {
+                format!("from {} to {}", number_text(min), number_text(max))
+            }
+            (Some(min), None) => format!("at least {}", number_text(min)),
+            (None, Some(max)) => format!("at most {}", number_text(max)),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The value ←→ give: `current` a step up or down, kept in the range;
+    /// `None` without a step, or when it can't move that way.
+    pub fn stepped(&self, current: &Value, up: bool) -> Option<Value> {
+        let (Some(step), Value::Number(n)) = (self.step, current) else {
+            return None;
+        };
+        let mut new = if up { n + step } else { n - step };
+        if let Some(max) = self.max {
+            new = new.min(max);
+        }
+        if let Some(min) = self.min {
+            new = new.max(min);
+        }
+        (new != *n).then_some(Value::Number(new))
+    }
+
+    /// Its type as shown, e.g. "a number" or "Mode (home, away)".
+    pub fn type_text(&self) -> String {
+        match &self.enumeration {
+            Some(e) => format!("{} ({})", e.name, e.values.join(", ")),
+            None => {
+                let mut text = kind_name(&self.initial).to_string();
+                if self.min.is_some() || self.max.is_some() {
+                    text = format!("{text} {}", self.range_text());
+                }
+                if let Some(step) = self.step {
+                    text.push_str(&format!(", in steps of {}", number_text(step)));
+                }
+                text
+            }
+        }
+    }
+}
+
+/// A file of the automations folder, and what is wrong with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutomationFile {
+    pub name: String,
+    /// Why it (or its newest version) isn't used.
+    pub error: Option<String>,
+}
+
+/// Whether two values are of the same type (number, true/false, text).
+pub fn same_kind(a: &Value, b: &Value) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+}
+
+/// The type of a value, for messages.
+pub fn kind_name(v: &Value) -> &'static str {
+    match v {
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "true or false",
+        Value::Text(_) => "a text",
+        Value::Null => "nothing",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuleStatus {
+    On,
+    Off,
+    /// An input has no value yet.
+    Waiting,
+    /// The script failed, or an input names an unknown device.
+    Error,
+}
+
+impl RuleStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleStatus::On => "on",
+            RuleStatus::Off => "off",
+            RuleStatus::Waiting => "waiting",
+            RuleStatus::Error => "error",
+        }
+    }
+}
+
+/// The current state of a rule, worked out by the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleState {
+    pub name: String,
+    pub status: RuleStatus,
+    /// The value of each input (as in [`RuleInfo::inputs`]), if it has one.
+    pub inputs: Vec<Option<Value>>,
+    /// When the status last changed (unix ms).
+    pub changed: i64,
+    /// What `when` gave, while all inputs have a value. It differs from the
+    /// status while a delay runs.
+    #[serde(default)]
+    pub condition: Option<bool>,
+    /// When the condition last changed (unix ms).
+    #[serde(default)]
+    pub condition_since: i64,
+    /// While a delay runs: when the status changes (unix ms), unless the
+    /// condition changes back first. Off turns on, on turns off.
+    #[serde(default)]
+    pub until: Option<i64>,
+    /// What the `reset` function last gave; its timer restarts when this
+    /// turns true.
+    #[serde(default)]
+    pub reset: Option<bool>,
+    /// When the notification is raised again (repeat or snooze), while on.
+    #[serde(default)]
+    pub next_notice: Option<i64>,
+    pub error: Option<String>,
+    /// The notification text, while on.
+    pub notice: Option<String>,
+}
+
+/// A length of time for the timer fields, from `seconds`, `minutes` or
+/// `hours`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Duration(pub i64);
+
+/// Shortest repeat allowed, so a mistake can't flood the notifications.
+pub const MIN_REPEAT_MS: i64 = 10_000;
+
+/// A duration as text, e.g. "45s", "5m", "1h 30m", "2m 05s".
+pub fn duration_text(ms: i64) -> String {
+    let s = (ms.max(0) + 999) / 1000;
+    let (h, m, sec) = (s / 3600, s / 60 % 60, s % 60);
+    match (h, m, sec) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}m {s:02}s"),
+        (h, 0, _) => format!("{h}h"),
+        (h, m, _) => format!("{h}h {m:02}m"),
+    }
+}
+
+/// What a rule's `notify` field says.
+#[derive(Clone)]
+enum Notify {
+    None,
+    /// `notify: true`: the rule's name.
+    Name,
+    Text(String),
+    Script(FnPtr),
+}
+
+/// What a rule sets a variable to: a fixed value, or a function of the
+/// variable's value and the inputs.
+#[derive(Clone)]
+enum Setter {
+    Fixed(Value),
+    Script(FnPtr),
+}
+
+struct Rule {
+    /// With variables as written (names); resolved when linking.
+    info: RuleInfo,
+    when: FnPtr,
+    reset: Option<FnPtr>,
+    notify: Notify,
+    set_on: Vec<(String, Setter)>,
+    set_off: Vec<(String, Setter)>,
+    send_on: Vec<CommandDecl>,
+    send_off: Vec<CommandDecl>,
+}
+
+struct Trigger {
+    /// With variables as written (names); resolved when linking.
+    info: TriggerInfo,
+    when: Option<FnPtr>,
+    notify: Notify,
+    set: Vec<(String, Setter)>,
+    send: Vec<CommandDecl>,
+}
+
+/// A variable as declared in a file.
+struct VarDecl {
+    name: String,
+    global: bool,
+    description: Option<String>,
+    initial: Value,
+    type_name: Option<String>,
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+}
+
+/// An enumeration type as declared in a file.
+struct EnumDecl {
+    enumeration: Enumeration,
+    global: bool,
+}
+
+/// The `rule`, `variable` and `enumeration` calls of a script.
+#[derive(Default)]
+struct Calls {
+    rules: Vec<(String, Map)>,
+    triggers: Vec<(String, Map)>,
+    variables: Vec<(String, Map)>,
+    enumerations: Vec<(String, Array, Map)>,
+}
+
+type Found = Arc<Mutex<Calls>>;
+
+/// One automations file, compiled and checked on its own.
+pub struct FileRules {
+    name: String,
+    engine: Engine,
+    ast: AST,
+    rules: Vec<Rule>,
+    triggers: Vec<Trigger>,
+    variables: Vec<VarDecl>,
+    enumerations: Vec<EnumDecl>,
+}
+
+impl std::fmt::Debug for FileRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileRules")
+            .field("name", &self.name)
+            .field("rules", &self.rules.len())
+            .finish()
+    }
+}
+
+fn engine(found: Found, file: &str) -> Engine {
+    let mut engine = Engine::new();
+    engine.set_max_operations(MAX_OPERATIONS);
+    engine.set_max_call_levels(32);
+    engine.set_max_string_size(10_000);
+    engine.set_max_array_size(10_000);
+    engine.set_max_map_size(1_000);
+    let (a, b) = (file.to_string(), file.to_string());
+    engine.on_print(move |s| eprintln!("{a}: {s}"));
+    engine.on_debug(move |s, _, pos| eprintln!("{b} {pos}: {s}"));
+    engine.register_type_with_name::<InputSource>("Input");
+    let calls = found.clone();
+    engine.register_fn(
+        "rule",
+        move |name: &str, fields: Map| -> Result<(), Box<rhai::EvalAltResult>> {
+            calls
+                .lock()
+                .map_err(|_| "rules are locked")?
+                .rules
+                .push((name.to_string(), fields));
+            Ok(())
+        },
+    );
+    let calls = found.clone();
+    engine.register_fn(
+        "trigger",
+        move |name: &str, fields: Map| -> Result<(), Box<rhai::EvalAltResult>> {
+            calls
+                .lock()
+                .map_err(|_| "rules are locked")?
+                .triggers
+                .push((name.to_string(), fields));
+            Ok(())
+        },
+    );
+    let calls = found.clone();
+    engine.register_fn(
+        "variable",
+        move |name: &str, fields: Map| -> Result<(), Box<rhai::EvalAltResult>> {
+            calls
+                .lock()
+                .map_err(|_| "rules are locked")?
+                .variables
+                .push((name.to_string(), fields));
+            Ok(())
+        },
+    );
+    let calls = found.clone();
+    engine.register_fn(
+        "enumeration",
+        move |name: &str, values: Array| -> Result<(), Box<rhai::EvalAltResult>> {
+            calls
+                .lock()
+                .map_err(|_| "rules are locked")?
+                .enumerations
+                .push((name.to_string(), values, Map::new()));
+            Ok(())
+        },
+    );
+    engine.register_fn(
+        "enumeration",
+        move |name: &str, values: Array, fields: Map| -> Result<(), Box<rhai::EvalAltResult>> {
+            found
+                .lock()
+                .map_err(|_| "rules are locked")?
+                .enumerations
+                .push((name.to_string(), values, fields));
+            Ok(())
+        },
+    );
+    engine.register_fn("variable", |name: &str| {
+        InputSource::Variable(name.trim().to_string())
+    });
+    engine.register_type_with_name::<ControlInfo>("Control");
+    engine.register_type_with_name::<CommandDecl>("Command");
+    engine.register_fn(
+        "device",
+        |device: &str,
+         key: &str,
+         on: Dynamic,
+         off: Dynamic|
+         -> Result<ControlInfo, Box<rhai::EvalAltResult>> {
+            Ok(ControlInfo {
+                device: device.trim().to_string(),
+                key: key.trim().to_string(),
+                on: Some(from_dynamic(&on)?),
+                off: Some(from_dynamic(&off)?),
+            })
+        },
+    );
+    engine.register_fn(
+        "device",
+        |device: &str, key: &str, on: Dynamic| -> Result<ControlInfo, Box<rhai::EvalAltResult>> {
+            Ok(ControlInfo {
+                device: device.trim().to_string(),
+                key: key.trim().to_string(),
+                on: Some(from_dynamic(&on)?),
+                off: None,
+            })
+        },
+    );
+    let command_value = |d: Dynamic| match d.clone().try_cast::<FnPtr>() {
+        Some(f) => CommandValue::Script(f),
+        None => CommandValue::Fixed(d),
+    };
+    engine.register_fn("command", move |device: &str, key: &str, value: Dynamic| {
+        CommandDecl::Device {
+            device: device.trim().to_string(),
+            key: key.trim().to_string(),
+            value: command_value(value),
+        }
+    });
+    engine.register_fn("publish", move |topic: &str, payload: Dynamic| {
+        CommandDecl::Publish {
+            topic: topic.trim().to_string(),
+            payload: command_value(payload),
+        }
+    });
+    engine.register_fn("clock", || InputSource::Clock);
+    engine.register_fn("value", |device: &str, key: &str| InputSource::Value {
+        device: device.trim().to_string(),
+        key: key.trim().to_string(),
+    });
+    engine.register_type_with_name::<Duration>("Duration");
+    for (name, unit) in [
+        ("seconds", 1_000.0),
+        ("minutes", 60_000.0),
+        ("hours", 3_600_000.0),
+    ] {
+        engine.register_fn(name, move |n: i64| Duration((n as f64 * unit) as i64));
+        engine.register_fn(name, move |n: f64| Duration((n * unit) as i64));
+    }
+    engine.register_fn("rule_state", |name: &str| {
+        InputSource::Rule(name.trim().to_string())
+    });
+    engine
+}
+
+/// A device value as a script sees it.
+fn to_dynamic(value: &Value) -> Dynamic {
+    match value {
+        Value::Number(n) => Dynamic::from_float(*n),
+        Value::Bool(b) => Dynamic::from_bool(*b),
+        Value::Text(s) => Dynamic::from(s.clone()),
+        Value::Null => Dynamic::UNIT,
+    }
+}
+
+/// The clock input's text ("2026-12-15 22:14", local time) as scripts see
+/// it: `hour`, `minute`, `minutes` (since midnight), `time` ("22:14"),
+/// `date`, `weekday` (1 = Monday ... 7 = Sunday) and `weekend`; with `home`
+/// also `sunrise` and `sunset` (minutes since midnight) and `sun_up`.
+pub fn clock_map(text: &str, home: Option<(f64, f64)>) -> Dynamic {
+    use chrono::{Datelike, Timelike};
+    let Ok(t) = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M") else {
+        return Dynamic::from(text.to_string());
+    };
+    let minutes = i64::from(t.hour() * 60 + t.minute());
+    let weekday = i64::from(t.weekday().number_from_monday());
+    let mut map = Map::new();
+    map.insert("hour".into(), Dynamic::from_int(i64::from(t.hour())));
+    map.insert("minute".into(), Dynamic::from_int(i64::from(t.minute())));
+    map.insert("minutes".into(), Dynamic::from_int(minutes));
+    map.insert("time".into(), Dynamic::from(t.format("%H:%M").to_string()));
+    map.insert(
+        "date".into(),
+        Dynamic::from(t.format("%Y-%m-%d").to_string()),
+    );
+    map.insert("weekday".into(), Dynamic::from_int(weekday));
+    map.insert("weekend".into(), Dynamic::from_bool(weekday >= 6));
+    if let Some((latitude, longitude)) = home {
+        let (rise, set) = sun_minutes(t.date(), latitude, longitude);
+        map.insert("sunrise".into(), Dynamic::from_int(rise));
+        map.insert("sunset".into(), Dynamic::from_int(set));
+        map.insert(
+            "sun_up".into(),
+            Dynamic::from_bool(minutes >= rise && minutes < set),
+        );
+    }
+    map.into()
+}
+
+/// Sunrise and sunset on `date` in local minutes since midnight. All day
+/// (0, 1440) for midnight sun; noon to noon (never up) for polar night.
+pub fn sun_minutes(date: chrono::NaiveDate, latitude: f64, longitude: f64) -> (i64, i64) {
+    use chrono::{TimeZone, Timelike};
+    let local = |ts: i64| {
+        chrono::Local
+            .timestamp_opt(ts, 0)
+            .single()
+            .map_or(0, |t| i64::from(t.hour() * 60 + t.minute()))
+    };
+    match crate::sun::sun(date, latitude, longitude) {
+        crate::sun::Sun::RisesAndSets { rise, set } => (local(rise), local(set)),
+        crate::sun::Sun::AlwaysUp => (0, 24 * 60),
+        crate::sun::Sun::AlwaysDown => (12 * 60, 12 * 60),
+    }
+}
+
+/// A script value as a variable value.
+fn from_dynamic(d: &Dynamic) -> Result<Value, String> {
+    if let Ok(b) = d.as_bool() {
+        Ok(Value::Bool(b))
+    } else if let Ok(f) = d.as_float() {
+        Ok(Value::Number(f))
+    } else if let Ok(i) = d.as_int() {
+        Ok(Value::Number(i as f64))
+    } else if d.is_string() {
+        Ok(Value::Text(d.clone().into_string().unwrap_or_default()))
+    } else {
+        Err(format!(
+            "{} can't be kept in a variable (use a number, true/false or a text)",
+            d.type_name()
+        ))
+    }
+}
+
+/// `global: true` in a declaration's fields.
+fn is_global(fields: &Map, what: &str) -> Result<bool, String> {
+    match fields.get("global") {
+        None => Ok(false),
+        Some(g) => g
+            .as_bool()
+            .map_err(|_| format!("{what}: global should be true or false")),
+    }
+}
+
+impl FileRules {
+    /// Reads and checks an automations file.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let name = path
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::compile(&name, &text)
+    }
+
+    /// Runs the automations file `name` and checks what it defines (on its
+    /// own; see [`RuleSet::link`] for checks across files).
+    pub fn compile(name: &str, text: &str) -> Result<Self, String> {
+        let found = Found::default();
+        let mut engine = engine(found.clone(), name);
+        let ast = engine.compile(text).map_err(|e| e.to_string())?;
+        let mut scope = Scope::new();
+        engine
+            .run_ast_with_scope(&mut scope, &ast)
+            .map_err(|e| e.to_string())?;
+        // The file's constants, for its functions as global::NAME (rule
+        // functions see them by name already).
+        let mut constants = Module::new();
+        for (name, constant, value) in scope.iter() {
+            if constant {
+                constants.set_var(name, value);
+            }
+        }
+        engine.register_static_module("global", constants.into());
+        let found = std::mem::take(&mut *found.lock().map_err(|_| "rules are locked")?);
+        let mut enumerations: Vec<EnumDecl> = Vec::new();
+        for (type_name, values, fields) in found.enumerations {
+            let e = Self::check_enumeration(type_name.trim(), values, fields)?;
+            if enumerations
+                .iter()
+                .any(|d| d.enumeration.name == e.enumeration.name)
+            {
+                return Err(format!(
+                    "There are two enumerations named \"{}\"",
+                    e.enumeration.name
+                ));
+            }
+            enumerations.push(e);
+        }
+        let mut variables: Vec<VarDecl> = Vec::new();
+        for (var, fields) in found.variables {
+            let v = Self::check_variable(var.trim(), fields)?;
+            if variables
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case(&v.name))
+            {
+                return Err(format!("There are two variables named \"{}\"", v.name));
+            }
+            variables.push(v);
+        }
+        let mut rules: Vec<Rule> = Vec::new();
+        for (rule, fields) in found.rules {
+            let mut rule = Self::check(rule.trim(), fields)?;
+            rule.info.file = name.to_string();
+            if rules
+                .iter()
+                .any(|r| r.info.name.eq_ignore_ascii_case(&rule.info.name))
+            {
+                return Err(format!("There are two rules named \"{}\"", rule.info.name));
+            }
+            rules.push(rule);
+        }
+        let mut triggers: Vec<Trigger> = Vec::new();
+        for (trigger, fields) in found.triggers {
+            let mut trigger = Self::check_trigger(trigger.trim(), fields)?;
+            trigger.info.file = name.to_string();
+            let taken = rules
+                .iter()
+                .map(|r| &r.info.name)
+                .chain(triggers.iter().map(|t| &t.info.name))
+                .any(|n| n.eq_ignore_ascii_case(&trigger.info.name));
+            if taken {
+                return Err(format!(
+                    "There are two rules or triggers named \"{}\"",
+                    trigger.info.name
+                ));
+            }
+            triggers.push(trigger);
+        }
+        Ok(Self {
+            name: name.to_string(),
+            engine,
+            ast,
+            rules,
+            triggers,
+            variables,
+            enumerations,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn check_enumeration(name: &str, values: Array, fields: Map) -> Result<EnumDecl, String> {
+        if name.is_empty() {
+            return Err("An enumeration has no name".into());
+        }
+        let what = format!("Enumeration \"{name}\"");
+        let global = is_global(&fields, &what)?;
+        if let Some(field) = fields.keys().find(|k| k.as_str() != "global") {
+            return Err(format!("{what}: unknown field \"{field}\" (use global)"));
+        }
+        let mut list: Vec<String> = Vec::new();
+        for v in values {
+            let text = v.clone().into_string().map_err(|_| {
+                format!("{what}: its values should be texts, not {}", v.type_name())
+            })?;
+            let text = text.trim().to_string();
+            if text.is_empty() || list.contains(&text) {
+                return Err(format!("{what}: values must be unique and not empty"));
+            }
+            list.push(text);
+        }
+        if list.is_empty() {
+            return Err(format!("{what}: give it values, e.g. [\"home\", \"away\"]"));
+        }
+        Ok(EnumDecl {
+            enumeration: Enumeration {
+                name: name.to_string(),
+                values: list,
+            },
+            global,
+        })
+    }
+
+    fn check_variable(name: &str, fields: Map) -> Result<VarDecl, String> {
+        if name.is_empty() {
+            return Err("A variable has no name".into());
+        }
+        let mut initial = None;
+        let mut description = None;
+        let mut type_name = None;
+        let (mut min, mut max, mut step) = (None, None, None);
+        let number = |field: &str, d: &Dynamic| -> Result<f64, String> {
+            d.as_float()
+                .or_else(|_| d.as_int().map(|i| i as f64))
+                .map_err(|_| {
+                    format!(
+                        "Variable \"{name}\": {field} should be a number, not {}",
+                        d.type_name()
+                    )
+                })
+        };
+        let global = is_global(&fields, &format!("Variable \"{name}\""))?;
+        for (field, value) in fields {
+            match field.as_str() {
+                "initial" => {
+                    initial = Some(
+                        from_dynamic(&value)
+                            .map_err(|e| format!("Variable \"{name}\": initial: {e}"))?,
+                    )
+                }
+                "description" => {
+                    description = value
+                        .clone()
+                        .into_string()
+                        .ok()
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                }
+                "type" => {
+                    type_name = Some(value.clone().into_string().map_err(|_| {
+                        format!("Variable \"{name}\": type should be the name of an enumeration")
+                    })?)
+                }
+                "min" => min = Some(number(&field, &value)?),
+                "max" => max = Some(number(&field, &value)?),
+                "step" => step = Some(number(&field, &value)?),
+                "global" => {}
+                _ => {
+                    return Err(format!(
+                        "Variable \"{name}\": unknown field \"{field}\" (use initial, type, \
+                         min, max, step, global or description)"
+                    ));
+                }
+            }
+        }
+        let initial = initial.ok_or_else(|| {
+            format!("Variable \"{name}\": give it an initial value, e.g. initial: 0")
+        })?;
+        if (min.is_some() || max.is_some() || step.is_some())
+            && !matches!(initial, Value::Number(_))
+        {
+            return Err(format!(
+                "Variable \"{name}\": min, max and step are for numbers (its initial value \
+                 isn't one)"
+            ));
+        }
+        if let (Some(min), Some(max)) = (min, max)
+            && min > max
+        {
+            return Err(format!("Variable \"{name}\": min is above max"));
+        }
+        if step.is_some_and(|s| s <= 0.0) {
+            return Err(format!("Variable \"{name}\": step should be above 0"));
+        }
+        Ok(VarDecl {
+            name: name.to_string(),
+            global,
+            description,
+            initial,
+            type_name,
+            min,
+            max,
+            step,
+        })
+    }
+
+    fn check_trigger(name: &str, fields: Map) -> Result<Trigger, String> {
+        if name.is_empty() {
+            return Err("A trigger has no name".into());
+        }
+        let wrong = |field: &str, should: &str, d: &Dynamic| {
+            format!(
+                "Trigger \"{name}\": {field} should be {should}, not {}",
+                d.type_name()
+            )
+        };
+        let texts = |field: &str, d: &Dynamic| -> Result<Vec<String>, String> {
+            let list = d
+                .clone()
+                .try_cast::<Array>()
+                .ok_or_else(|| wrong(field, "a list of names, e.g. [\"b\"]", d))?;
+            list.iter()
+                .map(|v| {
+                    v.clone()
+                        .into_string()
+                        .map(|t| t.trim().to_string())
+                        .map_err(|_| wrong(field, "a list of names", d))
+                })
+                .collect()
+        };
+        let mut inputs = Vec::new();
+        let mut send = Vec::new();
+        let mut on = None;
+        let mut when = None;
+        let mut level = Level::Info;
+        let mut notify = Notify::None;
+        let mut set = Vec::new();
+        let mut restarts = Vec::new();
+        let mut description = None;
+        for (field, value) in fields {
+            match field.as_str() {
+                "inputs" => {
+                    let map = value
+                        .clone()
+                        .try_cast::<Map>()
+                        .ok_or_else(|| wrong(&field, "a map, e.g. #{ b: value(...) }", &value))?;
+                    for (input, source) in map {
+                        let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
+                            format!(
+                                "Trigger \"{name}\": input \"{input}\" should be \
+                                 value(device, key), rule_state(name), variable(name) or clock(), not {}",
+                                source.type_name()
+                            )
+                        })?;
+                        inputs.push(RuleInput {
+                            name: input.to_string(),
+                            source,
+                        });
+                    }
+                }
+                "on" => on = Some(texts(&field, &value)?),
+                "restart" => restarts = texts(&field, &value)?,
+                "send" => send = commands(&format!("Trigger \"{name}\""), &field, &value)?,
+                "when" => {
+                    when = Some(value.clone().try_cast::<FnPtr>().ok_or_else(|| {
+                        wrong(
+                            &field,
+                            "a function, e.g. |i, old| i.b == \"single\"",
+                            &value,
+                        )
+                    })?)
+                }
+                "notify" => {
+                    notify = if let Some(f) = value.clone().try_cast::<FnPtr>() {
+                        Notify::Script(f)
+                    } else if let Ok(b) = value.as_bool() {
+                        if b { Notify::Name } else { Notify::None }
+                    } else if let Ok(text) = value.clone().into_string() {
+                        Notify::Text(text)
+                    } else {
+                        return Err(wrong(&field, "true, a text or a function", &value));
+                    };
+                }
+                "set" => {
+                    let map = value.clone().try_cast::<Map>().ok_or_else(|| {
+                        wrong(&field, "a map, e.g. #{ count: |v, i| v + 1 }", &value)
+                    })?;
+                    for (var, setter) in map {
+                        let setter = match setter.clone().try_cast::<FnPtr>() {
+                            Some(f) => Setter::Script(f),
+                            None => Setter::Fixed(
+                                from_dynamic(&setter)
+                                    .map_err(|e| format!("Trigger \"{name}\": set: {var}: {e}"))?,
+                            ),
+                        };
+                        set.push((var.to_string(), setter));
+                    }
+                }
+                "level" => {
+                    level = value
+                        .clone()
+                        .into_string()
+                        .ok()
+                        .and_then(|t| Level::parse(&t))
+                        .ok_or_else(|| {
+                            wrong(
+                                &field,
+                                "\"error\", \"warn\", \"info\", \"debug\" or \"trace\"",
+                                &value,
+                            )
+                        })?;
+                }
+                "description" => {
+                    let text = value
+                        .clone()
+                        .into_string()
+                        .map_err(|_| wrong(&field, "text", &value))?;
+                    description = Some(text.trim().to_string()).filter(|t| !t.is_empty());
+                }
+                _ => {
+                    return Err(format!(
+                        "Trigger \"{name}\": unknown field \"{field}\" (use inputs, on, when, \
+                         set, notify, level, send, restart or description)"
+                    ));
+                }
+            }
+        }
+        if inputs.is_empty() {
+            return Err(format!("Trigger \"{name}\": give it inputs"));
+        }
+        // By default every input fires it, but not the variables it sets
+        // itself (else setting one would fire it again).
+        let on = on.unwrap_or_else(|| {
+            inputs
+                .iter()
+                .filter(|i| {
+                    !matches!(&i.source, InputSource::Variable(v) if set.iter().any(|(s, _)| s == v))
+                        && i.source != InputSource::Clock
+                })
+                .map(|i| i.name.clone())
+                .collect()
+        });
+        if let Some(missing) = on.iter().find(|n| !inputs.iter().any(|i| i.name == **n)) {
+            return Err(format!(
+                "Trigger \"{name}\": on names \"{missing}\", which isn't one of its inputs"
+            ));
+        }
+        if on.is_empty() {
+            return Err(format!("Trigger \"{name}\": on needs at least one input"));
+        }
+        if set.is_empty()
+            && matches!(notify, Notify::None)
+            && restarts.is_empty()
+            && send.is_empty()
+        {
+            return Err(format!(
+                "Trigger \"{name}\": give it something to do: set, notify, send or restart"
+            ));
+        }
+        Ok(Trigger {
+            info: TriggerInfo {
+                name: name.to_string(),
+                file: String::new(),
+                description,
+                inputs,
+                on,
+                filtered: when.is_some(),
+                notifies: !matches!(notify, Notify::None),
+                level,
+                sets: set.iter().map(|(v, _)| v.clone()).collect(),
+                restarts,
+                sends: send.iter().map(CommandDecl::label).collect(),
+            },
+            when,
+            notify,
+            set,
+            send,
+        })
+    }
+
+    fn check(name: &str, fields: Map) -> Result<Rule, String> {
+        if name.is_empty() {
+            return Err("A rule has no name".into());
+        }
+        let wrong = |field: &str, should: &str, d: &Dynamic| {
+            format!(
+                "Rule \"{name}\": {field} should be {should}, not {}",
+                d.type_name()
+            )
+        };
+        let mut inputs = Vec::new();
+        let mut when = None;
+        let mut reset = None;
+        let (mut set_on, mut set_off) = (Vec::new(), Vec::new());
+        let (mut send_on, mut send_off) = (Vec::new(), Vec::new());
+        let mut controls = Vec::new();
+        let mut notify = Notify::None;
+        let mut level = Level::Info;
+        let mut description = None;
+        let (mut delay_on, mut delay_off, mut repeat) = (None, None, None);
+        for (field, value) in fields {
+            match field.as_str() {
+                "inputs" => {
+                    let map = value.clone().try_cast::<Map>().ok_or_else(|| {
+                        wrong(&field, "a map, e.g. #{ temp: value(...) }", &value)
+                    })?;
+                    for (input, source) in map {
+                        let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
+                            format!(
+                                "Rule \"{name}\": input \"{input}\" should be \
+                                 value(device, key), rule_state(name), variable(name) or clock(), not {}",
+                                source.type_name()
+                            )
+                        })?;
+                        if let InputSource::Value { device, key } = &source
+                            && (device.is_empty() || key.is_empty())
+                        {
+                            return Err(format!(
+                                "Rule \"{name}\": input \"{input}\" needs a device and a key"
+                            ));
+                        }
+                        inputs.push(RuleInput {
+                            name: input.to_string(),
+                            source,
+                        });
+                    }
+                }
+                "send_when_on" => send_on = commands(&format!("Rule \"{name}\""), &field, &value)?,
+                "send_when_off" => {
+                    send_off = commands(&format!("Rule \"{name}\""), &field, &value)?
+                }
+                "control" => {
+                    let list = value.clone().try_cast::<Array>().ok_or_else(|| {
+                        wrong(
+                            &field,
+                            "a list, e.g. [ device(\"Hall/Lamp\", \"state\", \"ON\", \"OFF\") ]",
+                            &value,
+                        )
+                    })?;
+                    for item in list {
+                        controls.push(item.clone().try_cast::<ControlInfo>().ok_or_else(|| {
+                            format!(
+                                "Rule \"{name}\": control: use device(name, key, on, off), not {}",
+                                item.type_name()
+                            )
+                        })?);
+                    }
+                }
+                "set_when_on" | "set_when_off" => {
+                    let map = value.clone().try_cast::<Map>().ok_or_else(|| {
+                        wrong(&field, "a map, e.g. #{ count: |v, i| v + 1 }", &value)
+                    })?;
+                    let mut setters = Vec::new();
+                    for (var, setter) in map {
+                        let setter = match setter.clone().try_cast::<FnPtr>() {
+                            Some(f) => Setter::Script(f),
+                            None => Setter::Fixed(
+                                from_dynamic(&setter)
+                                    .map_err(|e| format!("Rule \"{name}\": {field}: {var}: {e}"))?,
+                            ),
+                        };
+                        setters.push((var.to_string(), setter));
+                    }
+                    if field == "set_when_on" {
+                        set_on = setters;
+                    } else {
+                        set_off = setters;
+                    }
+                }
+                "reset" => {
+                    reset = Some(value.clone().try_cast::<FnPtr>().ok_or_else(|| {
+                        wrong(
+                            &field,
+                            "a function, e.g. |i| i.button == \"single\"",
+                            &value,
+                        )
+                    })?);
+                }
+                "when" => {
+                    when =
+                        Some(value.clone().try_cast::<FnPtr>().ok_or_else(|| {
+                            wrong(&field, "a function, e.g. |i| i.temp > 5", &value)
+                        })?);
+                }
+                "notify" => {
+                    notify = if let Some(f) = value.clone().try_cast::<FnPtr>() {
+                        Notify::Script(f)
+                    } else if let Ok(b) = value.as_bool() {
+                        if b { Notify::Name } else { Notify::None }
+                    } else if let Ok(text) = value.clone().into_string() {
+                        Notify::Text(text)
+                    } else {
+                        return Err(wrong(&field, "true, a text or a function", &value));
+                    };
+                }
+                "delay_on" | "delay_off" | "repeat" => {
+                    let Duration(ms) = value
+                        .clone()
+                        .try_cast::<Duration>()
+                        .ok_or_else(|| wrong(&field, "a time, e.g. minutes(5)", &value))?;
+                    if ms < 0 {
+                        return Err(format!("Rule \"{name}\": {field} can't be negative"));
+                    }
+                    match field.as_str() {
+                        "delay_on" => delay_on = Some(ms).filter(|&ms| ms > 0),
+                        "delay_off" => delay_off = Some(ms).filter(|&ms| ms > 0),
+                        _ => repeat = Some(ms),
+                    }
+                }
+                "level" => {
+                    level = value
+                        .clone()
+                        .into_string()
+                        .ok()
+                        .and_then(|t| Level::parse(&t))
+                        .ok_or_else(|| {
+                            wrong(
+                                &field,
+                                "\"error\", \"warn\", \"info\", \"debug\" or \"trace\"",
+                                &value,
+                            )
+                        })?;
+                }
+                "description" => {
+                    let text = value
+                        .clone()
+                        .into_string()
+                        .map_err(|_| wrong(&field, "text", &value))?;
+                    description = Some(text.trim().to_string()).filter(|t| !t.is_empty());
+                }
+                _ => {
+                    return Err(format!(
+                        "Rule \"{name}\": unknown field \"{field}\" (use inputs, when, notify, level, \
+                         delay_on, delay_off, repeat, reset, set_when_on, set_when_off, control, \
+                         send_when_on, send_when_off or description)"
+                    ));
+                }
+            }
+        }
+        if inputs.is_empty() {
+            return Err(format!("Rule \"{name}\": give it inputs"));
+        }
+        let when = when.ok_or_else(|| format!("Rule \"{name}\": give it a when function"))?;
+        if let Some(ms) = repeat {
+            if matches!(notify, Notify::None) {
+                return Err(format!("Rule \"{name}\": repeat needs notify"));
+            }
+            if ms < MIN_REPEAT_MS {
+                return Err(format!(
+                    "Rule \"{name}\": repeat at most every {}",
+                    duration_text(MIN_REPEAT_MS)
+                ));
+            }
+        }
+        Ok(Rule {
+            info: RuleInfo {
+                name: name.to_string(),
+                file: String::new(),
+                description,
+                inputs,
+                notifies: !matches!(notify, Notify::None),
+                level,
+                delay_on,
+                delay_off,
+                repeat,
+                resets: reset.is_some(),
+                sets_on: set_on.iter().map(|(v, _)| v.clone()).collect(),
+                sets_off: set_off.iter().map(|(v, _)| v.clone()).collect(),
+                controls,
+                sends_on: send_on.iter().map(CommandDecl::label).collect(),
+                sends_off: send_off.iter().map(CommandDecl::label).collect(),
+            },
+            when,
+            reset,
+            set_on,
+            set_off,
+            send_on,
+            send_off,
+            notify,
+        })
+    }
+}
+
+/// A declared command, with its value worked out by `call` if it is a
+/// function.
+fn work_out(
+    decl: &CommandDecl,
+    call: impl Fn(&FnPtr) -> Result<Dynamic, String>,
+) -> Result<Outgoing, String> {
+    let value = |v: &CommandValue| match v {
+        CommandValue::Fixed(d) => Ok(d.clone()),
+        CommandValue::Script(f) => call(f),
+    };
+    match decl {
+        CommandDecl::Device {
+            device,
+            key,
+            value: v,
+        } => Ok(Outgoing::Device {
+            device: device.clone(),
+            key: key.clone(),
+            value: from_dynamic(&value(v)?).map_err(|e| format!("{device} {key}: {e}"))?,
+        }),
+        CommandDecl::Publish { topic, payload } => Ok(Outgoing::Publish {
+            topic: topic.clone(),
+            payload: command_payload(&value(payload)?),
+        }),
+    }
+}
+
+/// A list of commands (`send`, `send_when_on`, ...), checked.
+fn commands(owner: &str, field: &str, value: &Dynamic) -> Result<Vec<CommandDecl>, String> {
+    let list = value.clone().try_cast::<Array>().ok_or_else(|| {
+        format!(
+            "{owner}: {field} should be a list, e.g. [ command(\"Hall/Lamp\", \"state\", \"ON\") ], \
+             not {}",
+            value.type_name()
+        )
+    })?;
+    list.iter()
+        .map(|item| {
+            item.clone().try_cast::<CommandDecl>().ok_or_else(|| {
+                format!(
+                    "{owner}: {field}: use command(device, key, value) or publish(topic, payload), \
+                     not {}",
+                    item.type_name()
+                )
+            })
+        })
+        .collect()
+}
+
+/// A command's value, worked out: a device value, or an MQTT payload (a
+/// map becomes JSON).
+fn command_payload(d: &Dynamic) -> String {
+    if let Some(map) = d.clone().try_cast::<Map>() {
+        return rhai::format_map_as_json(&map);
+    }
+    match d.clone().into_string() {
+        Ok(text) => text,
+        Err(_) => d.to_string(),
+    }
+}
+
+/// The rules of all automations files, linked and ready to evaluate.
+pub struct RuleSet {
+    files: Vec<Arc<FileRules>>,
+    /// Each rule as (file, rule) indices, in file order.
+    rules: Vec<(usize, usize)>,
+    /// The rules with their variables resolved to IDs.
+    infos: Vec<RuleInfo>,
+    /// Each trigger as (file, trigger) indices, in file order...
+    triggers: Vec<(usize, usize)>,
+    /// ...and with its variables resolved.
+    trigger_infos: Vec<TriggerInfo>,
+    /// Indices into `infos`, each rule after the rules it uses.
+    order: Vec<usize>,
+    /// Global variables first, then each file's own.
+    variables: Vec<VariableInfo>,
+    /// Where home is (latitude, longitude), for the sun in `clock()`.
+    home: Option<(f64, f64)>,
+}
+
+impl std::fmt::Debug for RuleSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(&self.infos).finish()
+    }
+}
+
+/// The rules in an order where each comes after the rules it uses, or the
+/// rules of a loop.
+fn sort(infos: &[RuleInfo]) -> Result<Vec<usize>, Vec<usize>> {
+    let index = |name: &str| infos.iter().position(|r| r.name.eq_ignore_ascii_case(name));
+    let uses: Vec<Vec<usize>> = infos
+        .iter()
+        .map(|rule| {
+            rule.inputs
+                .iter()
+                .filter_map(|input| match &input.source {
+                    InputSource::Rule(other) => index(other),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        New,
+        Visiting,
+        Done,
+    }
+    fn visit(
+        i: usize,
+        uses: &[Vec<usize>],
+        marks: &mut [Mark],
+        order: &mut Vec<usize>,
+        path: &mut Vec<usize>,
+    ) -> Result<(), Vec<usize>> {
+        match marks[i] {
+            Mark::Done => return Ok(()),
+            Mark::Visiting => {
+                let start = path.iter().position(|&p| p == i).unwrap_or(0);
+                let mut cycle = path[start..].to_vec();
+                cycle.push(i);
+                return Err(cycle);
+            }
+            Mark::New => {}
+        }
+        marks[i] = Mark::Visiting;
+        path.push(i);
+        for &u in &uses[i] {
+            visit(u, uses, marks, order, path)?;
+        }
+        path.pop();
+        marks[i] = Mark::Done;
+        order.push(i);
+        Ok(())
+    }
+    let mut marks = vec![Mark::New; infos.len()];
+    let mut order = Vec::new();
+    for i in 0..infos.len() {
+        visit(i, &uses, &mut marks, &mut order, &mut Vec::new())?;
+    }
+    Ok(order)
+}
+
+/// Why a file can't be linked.
+type LinkError = (usize, String);
+
+impl RuleSet {
+    /// No rules.
+    pub fn none() -> Self {
+        Self::link(Vec::new()).0
+    }
+
+    /// One file's rules on their own (for tests and simple use): the first
+    /// problem is the error.
+    pub fn compile(text: &str) -> Result<Self, String> {
+        let file = FileRules::compile("test.rhai", text)?;
+        let (set, errors) = Self::link(vec![Arc::new(file)]);
+        match errors.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(set),
+        }
+    }
+
+    /// Several files' rules, with the problems of each file that can't be
+    /// used (by name).
+    pub fn compile_files(files: &[(&str, &str)]) -> (Self, Vec<(String, String)>) {
+        let mut compiled = Vec::new();
+        let mut errors = Vec::new();
+        for (name, text) in files {
+            match FileRules::compile(name, text) {
+                Ok(f) => compiled.push(Arc::new(f)),
+                Err(e) => errors.push((name.to_string(), e)),
+            }
+        }
+        let (set, link_errors) = Self::link(compiled);
+        errors.extend(link_errors);
+        (set, errors)
+    }
+
+    /// Puts files together, leaving out each file that doesn't fit with the
+    /// others (a rule or global name used twice, a reference to something
+    /// that isn't there, rules using each other in a loop). Returns the
+    /// problems by file name. Files are taken in the order given; when two
+    /// files clash, the later one is left out. The rules keep that order.
+    pub fn link(files: Vec<Arc<FileRules>>) -> (Self, Vec<(String, String)>) {
+        let mut files = files;
+        let mut errors: Vec<(String, String)> = Vec::new();
+        loop {
+            match Self::try_link(&files) {
+                Ok(set) => return (set, errors),
+                Err(failed) => {
+                    // Leave out the failing files and try again.
+                    let mut failed = failed;
+                    failed.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
+                    failed.dedup_by_key(|(i, _)| *i);
+                    for (i, e) in failed {
+                        errors.push((files[i].name.clone(), e));
+                        files.remove(i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_link(files: &[Arc<FileRules>]) -> Result<Self, Vec<LinkError>> {
+        // Names shared by all files: rules, global variables and types.
+        let mut rule_names: HashMap<String, usize> = HashMap::new();
+        let mut global_types: HashMap<String, (usize, Enumeration)> = HashMap::new();
+        let mut global_vars: HashMap<String, usize> = HashMap::new();
+        for (f, file) in files.iter().enumerate() {
+            let clash = |what: &str, name: &str, other: usize| {
+                Err(vec![(
+                    f,
+                    format!("{what} \"{name}\" is also defined in {}", files[other].name),
+                )])
+            };
+            for name in file
+                .rules
+                .iter()
+                .map(|r| &r.info.name)
+                .chain(file.triggers.iter().map(|t| &t.info.name))
+            {
+                if let Some(&other) = rule_names.get(&name.to_lowercase()) {
+                    return clash("Rule or trigger", name, other);
+                }
+            }
+            for e in file.enumerations.iter().filter(|e| e.global) {
+                if let Some((other, _)) = global_types.get(&e.enumeration.name) {
+                    return clash("Global enumeration", &e.enumeration.name, *other);
+                }
+            }
+            for v in file.variables.iter().filter(|v| v.global) {
+                if let Some(&other) = global_vars.get(&v.name) {
+                    return clash("Global variable", &v.name, other);
+                }
+            }
+            for name in file
+                .rules
+                .iter()
+                .map(|r| &r.info.name)
+                .chain(file.triggers.iter().map(|t| &t.info.name))
+            {
+                rule_names.insert(name.to_lowercase(), f);
+            }
+            for e in file.enumerations.iter().filter(|e| e.global) {
+                global_types.insert(e.enumeration.name.clone(), (f, e.enumeration.clone()));
+            }
+            for v in file.variables.iter().filter(|v| v.global) {
+                global_vars.insert(v.name.clone(), f);
+            }
+        }
+        // Each file's variables, with their types and IDs.
+        let mut failed: Vec<LinkError> = Vec::new();
+        let mut globals = Vec::new();
+        let mut locals = Vec::new();
+        for (f, file) in files.iter().enumerate() {
+            for v in &file.variables {
+                if !v.global && global_vars.contains_key(&v.name) {
+                    failed.push((
+                        f,
+                        format!(
+                            "Variable \"{}\" has the name of a global variable (in {})",
+                            v.name, files[global_vars[&v.name]].name
+                        ),
+                    ));
+                    continue;
+                }
+                let enumeration = match &v.type_name {
+                    None => None,
+                    Some(t) => {
+                        let found = file
+                            .enumerations
+                            .iter()
+                            .find(|e| e.enumeration.name == *t)
+                            .map(|e| e.enumeration.clone())
+                            .or_else(|| global_types.get(t).map(|(_, e)| e.clone()));
+                        match found {
+                            Some(e) => Some(e),
+                            None => {
+                                failed.push((
+                                    f,
+                                    format!(
+                                        "Variable \"{}\": there is no enumeration \"{t}\"; \
+                                         define it with enumeration(\"{t}\", [...])",
+                                        v.name
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let info = VariableInfo {
+                    id: if v.global {
+                        v.name.clone()
+                    } else {
+                        format!("{}::{}", file.name, v.name)
+                    },
+                    name: v.name.clone(),
+                    file: (!v.global).then(|| file.name.clone()),
+                    declared_in: file.name.clone(),
+                    description: v.description.clone(),
+                    initial: v.initial.clone(),
+                    enumeration,
+                    min: v.min,
+                    max: v.max,
+                    step: v.step,
+                };
+                if let Err(e) = info.check(&info.initial) {
+                    failed.push((f, format!("Variable \"{}\": initial: {e}", v.name)));
+                    continue;
+                }
+                if v.global {
+                    globals.push(info);
+                } else {
+                    locals.push(info);
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Err(failed);
+        }
+        let mut variables = globals;
+        variables.extend(locals);
+        // The rules, with rule and variable references resolved.
+        let mut rules = Vec::new();
+        let mut infos = Vec::new();
+        for (f, file) in files.iter().enumerate() {
+            let resolve = |name: &str| -> Option<String> {
+                variables
+                    .iter()
+                    .find(|v| v.name == name && v.file.as_deref() == Some(&file.name))
+                    .or_else(|| {
+                        variables
+                            .iter()
+                            .find(|v| v.name == name && v.file.is_none())
+                    })
+                    .map(|v| v.id.clone())
+            };
+            for (r, rule) in file.rules.iter().enumerate() {
+                let mut info = rule.info.clone();
+                let missing = |name: &str| {
+                    (
+                        f,
+                        format!(
+                            "Rule \"{}\": there is no variable \"{name}\"; declare it with \
+                             variable(\"{name}\", #{{ initial: ... }})",
+                            info.name
+                        ),
+                    )
+                };
+                for input in &mut info.inputs {
+                    match &input.source {
+                        InputSource::Variable(name) => match resolve(name) {
+                            Some(id) => input.source = InputSource::Variable(id),
+                            None => failed.push(missing(name)),
+                        },
+                        InputSource::Rule(other)
+                            if !rule_names.contains_key(&other.to_lowercase()) =>
+                        {
+                            failed.push((
+                                f,
+                                format!(
+                                    "Rule \"{}\": there is no rule \"{other}\" for rule_state",
+                                    info.name
+                                ),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                for list in [&mut info.sets_on, &mut info.sets_off] {
+                    for var in list.iter_mut() {
+                        match resolve(var) {
+                            Some(id) => *var = id,
+                            None => failed.push(missing(var)),
+                        }
+                    }
+                }
+                rules.push((f, r));
+                infos.push(info);
+            }
+        }
+        // Only rules (not triggers) have a state or timers to use.
+        let is_rule = |name: &str| {
+            files.iter().any(|file| {
+                file.rules
+                    .iter()
+                    .any(|r| r.info.name.eq_ignore_ascii_case(name))
+            })
+        };
+        let mut triggers = Vec::new();
+        let mut trigger_infos = Vec::new();
+        for (f, file) in files.iter().enumerate() {
+            let resolve = |name: &str| -> Option<String> {
+                variables
+                    .iter()
+                    .find(|v| v.name == name && v.file.as_deref() == Some(&file.name))
+                    .or_else(|| {
+                        variables
+                            .iter()
+                            .find(|v| v.name == name && v.file.is_none())
+                    })
+                    .map(|v| v.id.clone())
+            };
+            for (t, trigger) in file.triggers.iter().enumerate() {
+                let mut info = trigger.info.clone();
+                let name = info.name.clone();
+                let mut problem =
+                    |text: String| failed.push((f, format!("Trigger \"{name}\": {text}")));
+                for input in &mut info.inputs {
+                    match &input.source {
+                        InputSource::Variable(var) => match resolve(var) {
+                            Some(id) => input.source = InputSource::Variable(id),
+                            None => problem(format!("there is no variable \"{var}\"")),
+                        },
+                        InputSource::Rule(other) if !is_rule(other) => {
+                            problem(format!("there is no rule \"{other}\" for rule_state"))
+                        }
+                        _ => {}
+                    }
+                }
+                for var in &mut info.sets {
+                    match resolve(var) {
+                        Some(id) => *var = id,
+                        None => problem(format!("there is no variable \"{var}\"")),
+                    }
+                }
+                for other in &info.restarts {
+                    if !is_rule(other) {
+                        problem(format!("there is no rule \"{other}\" to restart"));
+                    }
+                }
+                triggers.push((f, t));
+                trigger_infos.push(info);
+            }
+        }
+        if !failed.is_empty() {
+            return Err(failed);
+        }
+        let order = sort(&infos).map_err(|cycle| {
+            let names: Vec<&str> = cycle.iter().map(|&i| infos[i].name.as_str()).collect();
+            let message = format!("The rules use each other in a loop: {}", names.join(" → "));
+            cycle
+                .iter()
+                .map(|&i| (rules[i].0, message.clone()))
+                .collect::<Vec<_>>()
+        })?;
+        Ok(Self {
+            files: files.to_vec(),
+            rules,
+            infos,
+            triggers,
+            trigger_infos,
+            order,
+            variables,
+            home: None,
+        })
+    }
+
+    /// Where home is (latitude, longitude), for the sun in `clock()`.
+    pub fn set_home(&mut self, home: Option<(f64, f64)>) {
+        self.home = home;
+    }
+
+    /// An input's value as scripts see it.
+    fn script_value(&self, source: &InputSource, value: &Value) -> Dynamic {
+        match (source, value) {
+            (InputSource::Clock, Value::Text(t)) => clock_map(t, self.home),
+            _ => to_dynamic(value),
+        }
+    }
+
+    /// The commands rule `rule` sends on turning on (`on`) or off: its
+    /// controlled devices first, then `send_when_on`/`send_when_off`.
+    pub fn rule_commands(
+        &self,
+        rule: usize,
+        on: bool,
+        values: &[Value],
+    ) -> Vec<Result<Outgoing, String>> {
+        let (file, r) = self.rule(rule);
+        let mut out: Vec<Result<Outgoing, String>> = r
+            .info
+            .controls
+            .iter()
+            .filter_map(|c| {
+                let value = if on { c.on.clone() } else { c.off.clone() }?;
+                Some(Ok(Outgoing::Device {
+                    device: c.device.clone(),
+                    key: c.key.clone(),
+                    value,
+                }))
+            })
+            .collect();
+        let decls = if on { &r.send_on } else { &r.send_off };
+        let inputs = self.input_map(rule, values);
+        for decl in decls {
+            out.push(work_out(decl, |f| {
+                f.call::<Dynamic>(&file.engine, &file.ast, (inputs.clone(),))
+                    .map_err(|e| e.to_string())
+            }));
+        }
+        out
+    }
+
+    /// The commands trigger `trigger` sends when it fires.
+    pub fn trigger_commands(
+        &self,
+        trigger: usize,
+        values: &[Option<Value>],
+        old: &[Option<Value>],
+    ) -> Vec<Result<Outgoing, String>> {
+        let decls = &self.trigger(trigger).1.send;
+        decls
+            .iter()
+            .map(|decl| {
+                work_out(decl, |f| {
+                    self.call_trigger_fn(
+                        trigger,
+                        f,
+                        vec![self.trigger_map(trigger, values).into()],
+                        self.trigger_map(trigger, old),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// No rules and no triggers.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.triggers.is_empty()
+    }
+
+    /// The triggers (all files, in file order), for the frontends.
+    pub fn trigger_infos(&self) -> Vec<TriggerInfo> {
+        self.trigger_infos.clone()
+    }
+
+    fn trigger(&self, i: usize) -> (&FileRules, &Trigger) {
+        let (f, t) = self.triggers[i];
+        let file = &self.files[f];
+        (file, &file.triggers[t])
+    }
+
+    /// Input values as the trigger's scripts see them (missing ones as ()).
+    fn trigger_map(&self, trigger: usize, values: &[Option<Value>]) -> Map {
+        self.trigger_infos[trigger]
+            .inputs
+            .iter()
+            .zip(values)
+            .map(|(input, value)| {
+                let v = value
+                    .as_ref()
+                    .map_or(Dynamic::UNIT, |v| self.script_value(&input.source, v));
+                (input.name.as_str().into(), v)
+            })
+            .collect()
+    }
+
+    /// Calls `f` with `args` and the old values; a function that doesn't
+    /// take the old values (e.g. `|i| ...`) is called without them.
+    fn call_trigger_fn(
+        &self,
+        trigger: usize,
+        f: &FnPtr,
+        args: Vec<Dynamic>,
+        old: Map,
+    ) -> Result<Dynamic, String> {
+        let file = self.trigger(trigger).0;
+        let mut with_old = args.clone();
+        with_old.push(old.into());
+        match f.call::<Dynamic>(&file.engine, &file.ast, with_old) {
+            Err(e) if matches!(*e, rhai::EvalAltResult::ErrorFunctionNotFound(..)) => f
+                .call::<Dynamic>(&file.engine, &file.ast, args)
+                .map_err(|e| e.to_string()),
+            other => other.map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Whether trigger `trigger` fires for these values (its `when`
+    /// filter; true without one).
+    pub fn trigger_fires(
+        &self,
+        trigger: usize,
+        values: &[Option<Value>],
+        old: &[Option<Value>],
+    ) -> Result<bool, String> {
+        let Some(when) = &self.trigger(trigger).1.when else {
+            return Ok(true);
+        };
+        let args = vec![self.trigger_map(trigger, values).into()];
+        let d = self.call_trigger_fn(trigger, when, args, self.trigger_map(trigger, old))?;
+        d.as_bool()
+            .map_err(|_| format!("when gave {} instead of true or false", d.type_name()))
+    }
+
+    /// The notification text of a trigger firing; `None` if it doesn't notify.
+    pub fn trigger_message(
+        &self,
+        trigger: usize,
+        values: &[Option<Value>],
+        old: &[Option<Value>],
+    ) -> Option<Result<String, String>> {
+        let t = self.trigger(trigger).1;
+        Some(match &t.notify {
+            Notify::None => return None,
+            Notify::Name => Ok(t.info.name.clone()),
+            Notify::Text(text) => Ok(text.clone()),
+            Notify::Script(f) => self
+                .call_trigger_fn(
+                    trigger,
+                    f,
+                    vec![self.trigger_map(trigger, values).into()],
+                    self.trigger_map(trigger, old),
+                )
+                .map(|d| d.to_string()),
+        })
+    }
+
+    /// The new value of variable number `n` that a trigger sets.
+    pub fn trigger_set_value(
+        &self,
+        trigger: usize,
+        n: usize,
+        current: &Value,
+        values: &[Option<Value>],
+        old: &[Option<Value>],
+    ) -> Result<Value, String> {
+        let (var, setter) = &self.trigger(trigger).1.set[n];
+        let new = match setter {
+            Setter::Fixed(v) => v.clone(),
+            Setter::Script(f) => self
+                .call_trigger_fn(
+                    trigger,
+                    f,
+                    vec![
+                        to_dynamic(current),
+                        self.trigger_map(trigger, values).into(),
+                    ],
+                    self.trigger_map(trigger, old),
+                )
+                .and_then(|d| from_dynamic(&d))
+                .map_err(|e| format!("setting {var}: {e}"))?,
+        };
+        let id = &self.trigger_infos[trigger].sets[n];
+        if let Some(v) = self.variables.iter().find(|v| v.id == *id) {
+            v.check(&new).map_err(|e| format!("setting {e}"))?;
+        }
+        Ok(new)
+    }
+
+    /// The names of the files in use.
+    pub fn file_names(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.name.clone()).collect()
+    }
+
+    /// The declared variables: the global ones, then each file's own.
+    pub fn variables(&self) -> &[VariableInfo] {
+        &self.variables
+    }
+
+    fn rule(&self, i: usize) -> (&FileRules, &Rule) {
+        let (f, r) = self.rules[i];
+        let file = &self.files[f];
+        (file, &file.rules[r])
+    }
+
+    /// The new value of variable number `n` of the variables rule `rule`
+    /// sets when it turns on (`on`) or off, from the variable's `current`
+    /// value and the rule's input values.
+    pub fn set_value(
+        &self,
+        rule: usize,
+        on: bool,
+        n: usize,
+        current: &Value,
+        values: &[Value],
+    ) -> Result<Value, String> {
+        let (file, r) = self.rule(rule);
+        let (var, setter) = &(if on { &r.set_on } else { &r.set_off })[n];
+        let new = match setter {
+            Setter::Fixed(v) => v.clone(),
+            Setter::Script(f) => f
+                .call::<Dynamic>(
+                    &file.engine,
+                    &file.ast,
+                    (to_dynamic(current), self.input_map(rule, values)),
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|d| from_dynamic(&d))
+                .map_err(|e| format!("setting {var}: {e}"))?,
+        };
+        let info = &self.infos[rule];
+        let id = &(if on { &info.sets_on } else { &info.sets_off })[n];
+        if let Some(v) = self.variables.iter().find(|v| v.id == *id) {
+            v.check(&new).map_err(|e| format!("setting {e}"))?;
+        }
+        Ok(new)
+    }
+
+    /// The rules (all files, in file order), for the frontends.
+    pub fn infos(&self) -> Vec<RuleInfo> {
+        self.infos.clone()
+    }
+
+    /// Indices of the rules (into [`Self::infos`]) in evaluation order.
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    fn input_map(&self, rule: usize, values: &[Value]) -> Map {
+        self.infos[rule]
+            .inputs
+            .iter()
+            .zip(values)
+            .map(|(input, value)| {
+                (
+                    input.name.as_str().into(),
+                    self.script_value(&input.source, value),
+                )
+            })
+            .collect()
+    }
+
+    fn call(&self, rule: usize, f: &FnPtr, values: &[Value]) -> Result<Dynamic, String> {
+        let (file, _) = self.rule(rule);
+        f.call::<Dynamic>(&file.engine, &file.ast, (self.input_map(rule, values),))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether rule `rule` is on for these input values (one per input).
+    pub fn evaluate(&self, rule: usize, values: &[Value]) -> Result<bool, String> {
+        let result = self.call(rule, &self.rule(rule).1.when, values)?;
+        result
+            .as_bool()
+            .map_err(|_| format!("when gave {} instead of true or false", result.type_name()))
+    }
+
+    /// What rule `rule`'s `reset` function gives for these values; `None`
+    /// if it has none.
+    pub fn reset(&self, rule: usize, values: &[Value]) -> Option<Result<bool, String>> {
+        let f = self.rule(rule).1.reset.as_ref()?;
+        Some(
+            self.call(rule, f, values)
+                .and_then(|d| {
+                    d.as_bool().map_err(|_| {
+                        format!("reset gave {} instead of true or false", d.type_name())
+                    })
+                })
+                .map_err(|e| format!("reset: {e}")),
+        )
+    }
+
+    /// The notification text of rule `rule` for these input values; `None`
+    /// if it doesn't notify.
+    pub fn message(&self, rule: usize, values: &[Value]) -> Option<Result<String, String>> {
+        let r = self.rule(rule).1;
+        Some(match &r.notify {
+            Notify::None => return None,
+            Notify::Name => Ok(r.info.name.clone()),
+            Notify::Text(t) => Ok(t.clone()),
+            Notify::Script(f) => self.call(rule, f, values).map(|d| d.to_string()),
+        })
+    }
+}
+
+/// Rule indices by name (ignoring case).
+pub fn index_by_name(rules: &[RuleInfo]) -> HashMap<String, usize> {
+    rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.name.to_lowercase(), i))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULES: &str = r#"
+        rule("Freezer warm", #{
+            inputs: #{ temp: value("Kitchen/Freezer", "temperature") },
+            when: |i| i.temp > -12,
+            notify: |i| `Freezer is at ${i.temp} °C`,
+        });
+        rule("Away", #{
+            description: "Nobody moving and the door shut",
+            inputs: #{ hall: value("Hall motion", "occupancy"), warm: rule_state("Freezer warm") },
+            when: |i| !i.hall && i.warm,
+            notify: true,
+        });
+    "#;
+
+    #[test]
+    fn rules_are_read_with_their_inputs() {
+        let set = RuleSet::compile(RULES).unwrap();
+        let infos = set.infos();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].name, "Freezer warm");
+        assert_eq!(
+            infos[0].inputs[0].source,
+            InputSource::Value {
+                device: "Kitchen/Freezer".into(),
+                key: "temperature".into()
+            }
+        );
+        assert!(infos[0].notifies);
+        assert_eq!(
+            infos[1].description.as_deref(),
+            Some("Nobody moving and the door shut")
+        );
+        assert_eq!(
+            infos[1].inputs[1].source,
+            InputSource::Rule("Freezer warm".into())
+        );
+        // Freezer warm is used by Away, so it is evaluated first.
+        assert_eq!(set.order(), &[0, 1]);
+    }
+
+    #[test]
+    fn rules_are_evaluated() {
+        let set = RuleSet::compile(RULES).unwrap();
+        // Integers in the script compare with the (float) values.
+        assert_eq!(set.evaluate(0, &[Value::Number(-8.5)]), Ok(true));
+        assert_eq!(set.evaluate(0, &[Value::Number(-18.0)]), Ok(false));
+        assert_eq!(
+            set.message(0, &[Value::Number(-8.5)]),
+            Some(Ok("Freezer is at -8.5 °C".into()))
+        );
+        // Inputs are given in name order: hall, warm.
+        assert_eq!(
+            set.evaluate(1, &[Value::Bool(false), Value::Bool(true)]),
+            Ok(true)
+        );
+        assert_eq!(set.message(1, &[]), Some(Ok("Away".into())));
+        // Rhai compares values of different types as unequal: false.
+        assert_eq!(set.evaluate(0, &[Value::Text("x".into())]), Ok(false));
+    }
+
+    #[test]
+    fn when_must_give_true_or_false() {
+        let set = RuleSet::compile(
+            r#"rule("R", #{ inputs: #{ a: value("D", "k") }, when: |i| i.a + 1 });"#,
+        )
+        .unwrap();
+        let err = set.evaluate(0, &[Value::Number(1.0)]).unwrap_err();
+        assert!(err.contains("true or false"), "{err}");
+    }
+
+    #[test]
+    fn mistakes_are_reported() {
+        let err = |text: &str| RuleSet::compile(text).unwrap_err();
+        assert!(err(r#"rule("R", #{ when: |i| true });"#).contains("give it inputs"));
+        assert!(err(r#"rule("R", #{ inputs: #{ a: value("D", "k") } });"#).contains("when"));
+        assert!(
+            err(r#"rule("R", #{ inputs: #{ a: 5 }, when: |i| true });"#)
+                .contains("value(device, key)")
+        );
+        assert!(
+            err(r#"rule("R", #{ inputs: #{ a: value("D", "k") }, when: |i| true, colour: 1 });"#)
+                .contains("unknown field")
+        );
+        assert!(
+            err(r#"rule("R", #{ inputs: #{ a: rule_state("X") }, when: |i| true });"#)
+                .contains("no rule \"X\"")
+        );
+        let two = r#"
+            rule("R", #{ inputs: #{ a: value("D", "k") }, when: |i| true });
+            rule("r", #{ inputs: #{ a: value("D", "k") }, when: |i| true });
+        "#;
+        assert!(err(two).contains("two rules"));
+        let looped = r#"
+            rule("A", #{ inputs: #{ b: rule_state("B") }, when: |i| i.b });
+            rule("B", #{ inputs: #{ a: rule_state("A") }, when: |i| i.a });
+        "#;
+        assert!(err(looped).contains("loop: A → B → A"), "{}", err(looped));
+    }
+
+    #[test]
+    fn the_starter_file_compiles() {
+        RuleSet::compile(STARTER_AUTOMATIONS).unwrap();
+    }
+
+    #[test]
+    fn scripts_cant_loop_forever() {
+        let set = RuleSet::compile(
+            r#"rule("R", #{ inputs: #{ a: value("D", "k") }, when: |i| { loop {} } });"#,
+        )
+        .unwrap();
+        assert!(set.evaluate(0, &[Value::Number(1.0)]).is_err());
+    }
+
+    #[test]
+    fn timers_are_read_and_checked() {
+        let set = RuleSet::compile(
+            r#"rule("R", #{ inputs: #{ a: value("D", "k") }, when: |i| i.a,
+                delay_on: minutes(5), delay_off: seconds(90), repeat: hours(0.5), notify: true });"#,
+        )
+        .unwrap();
+        let info = &set.infos()[0];
+        assert_eq!(info.delay_on, Some(300_000));
+        assert_eq!(info.delay_off, Some(90_000));
+        assert_eq!(info.repeat, Some(1_800_000));
+        let err = |fields: &str| {
+            RuleSet::compile(&format!(
+                r#"rule("R", #{{ inputs: #{{ a: value("D", "k") }}, when: |i| i.a, {fields} }});"#
+            ))
+            .unwrap_err()
+        };
+        assert!(err("delay_on: 5").contains("a time, e.g. minutes(5)"));
+        assert!(err("delay_off: seconds(-1)").contains("negative"));
+        assert!(err("repeat: minutes(5)").contains("repeat needs notify"));
+        assert!(err("repeat: seconds(1), notify: true").contains("at most every 10s"));
+    }
+
+    #[test]
+    fn durations_as_text() {
+        assert_eq!(duration_text(0), "0s");
+        assert_eq!(duration_text(45_000), "45s");
+        assert_eq!(duration_text(44_001), "45s");
+        assert_eq!(duration_text(300_000), "5m");
+        assert_eq!(duration_text(125_000), "2m 05s");
+        assert_eq!(duration_text(3_600_000), "1h");
+        assert_eq!(duration_text(5_400_000), "1h 30m");
+    }
+
+    #[test]
+    fn constants_are_seen_everywhere() {
+        let set = RuleSet::compile(
+            r#"
+            const LIMIT = -12;
+            fn warm(t) { t > global::LIMIT }
+            rule("R", #{ inputs: #{ t: value("D", "k") }, when: |i| warm(i.t) && i.t > LIMIT });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(set.evaluate(0, &[Value::Number(-11.0)]), Ok(true));
+        assert_eq!(set.evaluate(0, &[Value::Number(-13.0)]), Ok(false));
+    }
+
+    #[test]
+    fn variables_are_declared_read_and_set() {
+        let set = RuleSet::compile(
+            r#"
+            variable("count", #{ initial: 0, description: "Door openings" });
+            variable("away", #{ initial: false, global: true });
+            rule("Door", #{
+                inputs: #{ open: value("D", "contact"), away: variable("away") },
+                when: |i| i.open,
+                set_when_on: #{ count: |v, i| v + 1 },
+                set_when_off: #{ away: true, count: "many" },
+            });
+            "#,
+        )
+        .unwrap();
+        // Global variables first; a file's own have the file in their ID.
+        let vars = set.variables();
+        assert_eq!(vars[0].id, "away");
+        assert_eq!(vars[0].file, None);
+        assert_eq!(vars[1].id, "test.rhai::count");
+        assert_eq!(vars[1].name, "count");
+        assert_eq!(vars[1].file.as_deref(), Some("test.rhai"));
+        assert_eq!(vars[1].initial, Value::Number(0.0));
+        assert_eq!(vars[1].description.as_deref(), Some("Door openings"));
+        let info = &set.infos()[0];
+        assert_eq!(info.inputs[0].source, InputSource::Variable("away".into()));
+        assert_eq!(info.sets_on, ["test.rhai::count"]);
+        assert_eq!(info.sets_off, ["away", "test.rhai::count"]);
+        let values = [Value::Bool(false), Value::Bool(true)];
+        assert_eq!(
+            set.set_value(0, true, 0, &Value::Number(2.0), &values),
+            Ok(Value::Number(3.0))
+        );
+        assert_eq!(
+            set.set_value(0, false, 0, &Value::Bool(false), &values),
+            Ok(Value::Bool(true))
+        );
+        // A value of another type is refused.
+        let err = set
+            .set_value(0, false, 1, &Value::Number(1.0), &values)
+            .unwrap_err();
+        assert!(err.contains("count holds a number, not a text"), "{err}");
+    }
+
+    #[test]
+    fn number_variables_can_have_a_range_and_step() {
+        let set = RuleSet::compile(
+            r#"
+            variable("level", #{ initial: 50, min: 0, max: 100, step: 10 });
+            variable("floor", #{ initial: 2.5, min: -1 });
+            rule("R", #{ inputs: #{ b: value("D", "k") }, when: |i| i.b,
+                         set_when_on: #{ level: |v, i| v + 60 } });
+            "#,
+        )
+        .unwrap();
+        let level = &set.variables()[0];
+        assert_eq!(level.name, "level");
+        assert_eq!(level.type_text(), "a number from 0 to 100, in steps of 10");
+        assert_eq!(set.variables()[1].type_text(), "a number at least -1");
+        assert!(level.check(&Value::Number(100.0)).is_ok());
+        assert_eq!(
+            level.check(&Value::Number(120.0)),
+            Err("level must be from 0 to 100, not 120".into())
+        );
+        // Out of range from a rule: refused.
+        let err = set
+            .set_value(0, true, 0, &Value::Number(50.0), &[Value::Bool(true)])
+            .unwrap_err();
+        assert!(err.contains("from 0 to 100, not 110"), "{err}");
+        // Steps stop at the ends.
+        assert_eq!(
+            level.stepped(&Value::Number(95.0), true),
+            Some(Value::Number(100.0))
+        );
+        assert_eq!(level.stepped(&Value::Number(100.0), true), None);
+        assert_eq!(
+            level.stepped(&Value::Number(5.0), false),
+            Some(Value::Number(0.0))
+        );
+        assert_eq!(
+            set.variables()[1].stepped(&Value::Number(1.0), true),
+            None,
+            "no step"
+        );
+        // Mistakes.
+        let err = |text: &str| RuleSet::compile(text).err().unwrap();
+        assert!(
+            err(r#"variable("x", #{ initial: 200, max: 100 });"#).contains("at most 100, not 200")
+        );
+        assert!(
+            err(r#"variable("x", #{ initial: 1, min: 5, max: 2 });"#).contains("min is above max")
+        );
+        assert!(
+            err(r#"variable("x", #{ initial: 1, step: 0 });"#).contains("step should be above 0")
+        );
+        assert!(err(r#"variable("x", #{ initial: "a", min: 0 });"#).contains("are for numbers"));
+        assert!(
+            err(r#"variable("x", #{ initial: 1, min: "0" });"#).contains("min should be a number")
+        );
+    }
+
+    #[test]
+    fn scopes_across_files() {
+        let (set, errors) = RuleSet::compile_files(&[
+            (
+                "a.rhai",
+                r#"
+                enumeration("Mode", ["home", "away", "night"], #{ global: true });
+                variable("mode", #{ type: "Mode", initial: "home", global: true });
+                variable("count", #{ initial: 0 });
+                rule("A", #{ inputs: #{ m: variable("mode"), c: variable("count") },
+                             when: |i| i.m == "away" });
+                "#,
+            ),
+            (
+                "b.rhai",
+                r#"
+                enumeration("Level", ["low", "high"]);
+                variable("count", #{ initial: 10 });
+                variable("level", #{ type: "Level", initial: "low" });
+                rule("B", #{ inputs: #{ a: rule_state("A"), c: variable("count"),
+                                        m: variable("mode") },
+                             when: |i| i.a,
+                             set_when_on: #{ mode: "night", level: "high" } });
+                "#,
+            ),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ids: Vec<_> = set.variables().iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["mode", "a.rhai::count", "b.rhai::count", "b.rhai::level"]
+        );
+        // Each file sees its own count, and the global mode.
+        let infos = set.infos();
+        assert_eq!(
+            infos[0].inputs[0].source,
+            InputSource::Variable("a.rhai::count".into())
+        );
+        assert_eq!(
+            infos[1].inputs[1].source,
+            InputSource::Variable("b.rhai::count".into())
+        );
+        assert_eq!(
+            infos[1].inputs[2].source,
+            InputSource::Variable("mode".into())
+        );
+        // B uses A from the other file, so A comes first.
+        assert_eq!(set.order(), &[0, 1]);
+        // Enumerations: only their values.
+        let mode = &set.variables()[0];
+        assert_eq!(mode.type_text(), "Mode (home, away, night)");
+        assert!(mode.check(&Value::Text("night".into())).is_ok());
+        let err = mode.check(&Value::Text("party".into())).unwrap_err();
+        assert!(err.contains("one of home, away, night"), "{err}");
+        assert!(mode.check(&Value::Number(1.0)).is_err());
+        let values = [
+            Value::Bool(true),
+            Value::Number(1.0),
+            Value::Text("home".into()),
+        ];
+        assert_eq!(
+            set.set_value(1, true, 1, &Value::Text("home".into()), &values),
+            Ok(Value::Text("night".into()))
+        );
+    }
+
+    #[test]
+    fn files_that_dont_fit_are_left_out() {
+        let rule = |name: &str, extra: &str| {
+            format!(
+                r#"rule("{name}", #{{ inputs: #{{ a: value("D", "k") {extra} }}, when: |i| true }});"#
+            )
+        };
+        let (set, errors) = RuleSet::compile_files(&[
+            ("a.rhai", &rule("A", "")),
+            // The same rule name: the later file is left out.
+            ("b.rhai", &rule("a", "")),
+            // A file's own variable isn't seen by other files.
+            (
+                "c.rhai",
+                r#"variable("x", #{ initial: 1 }); enumeration("T", ["p"]);"#,
+            ),
+            ("d.rhai", &rule("D", r#", x: variable("x")"#)),
+            // ...nor its types.
+            ("e.rhai", r#"variable("y", #{ type: "T", initial: "p" });"#),
+            // A global name twice.
+            ("f.rhai", r#"variable("g", #{ initial: 1, global: true });"#),
+            ("g.rhai", r#"variable("g", #{ initial: 2, global: true });"#),
+            // A file variable with a global's name.
+            ("h.rhai", r#"variable("g", #{ initial: 3 });"#),
+            // A value outside its enumeration.
+            (
+                "i.rhai",
+                r#"enumeration("E", ["a"]); variable("z", #{ type: "E", initial: "b" });"#,
+            ),
+            // A broken file.
+            ("j.rhai", "rule("),
+        ]);
+        let failed: Vec<_> = errors.iter().map(|(f, _)| f.as_str()).collect();
+        let mut failed_sorted = failed.clone();
+        failed_sorted.sort();
+        assert_eq!(
+            failed_sorted,
+            [
+                "b.rhai", "d.rhai", "e.rhai", "g.rhai", "h.rhai", "i.rhai", "j.rhai"
+            ],
+            "{errors:?}"
+        );
+        let error = |f: &str| &errors.iter().find(|(n, _)| n == f).unwrap().1;
+        assert!(error("b.rhai").contains("also defined in a.rhai"));
+        assert!(error("d.rhai").contains("no variable \"x\""));
+        assert!(error("e.rhai").contains("no enumeration \"T\""));
+        assert!(error("g.rhai").contains("also defined in f.rhai"));
+        assert!(error("h.rhai").contains("name of a global variable"));
+        assert!(error("i.rhai").contains("one of a"));
+        assert_eq!(set.file_names(), ["a.rhai", "c.rhai", "f.rhai"]);
+        // Rules using each other in a loop across files are left out too.
+        let (set, errors) = RuleSet::compile_files(&[
+            (
+                "a.rhai",
+                r#"rule("A", #{ inputs: #{ b: rule_state("B") }, when: |i| i.b });"#,
+            ),
+            (
+                "b.rhai",
+                r#"rule("B", #{ inputs: #{ a: rule_state("A") }, when: |i| i.a });"#,
+            ),
+            ("c.rhai", &rule("C", "")),
+        ]);
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].1.contains("loop"), "{errors:?}");
+        assert_eq!(set.file_names(), ["c.rhai"]);
+    }
+
+    #[test]
+    fn variable_mistakes_are_reported() {
+        let err = |text: &str| RuleSet::compile(text).unwrap_err();
+        let rule = |extra: &str| {
+            format!(
+                r#"rule("R", #{{ inputs: #{{ a: value("D", "k") }}, when: |i| true, {extra} }});"#
+            )
+        };
+        assert!(err(&rule(r#"set_when_on: #{ x: 1 }"#)).contains("no variable \"x\""));
+        assert!(
+            err(r#"rule("R", #{ inputs: #{ a: variable("x") }, when: |i| true });"#)
+                .contains("no variable \"x\"")
+        );
+        assert!(err(r#"variable("x", #{});"#).contains("initial value"));
+        assert!(err(r#"variable("x", #{ initial: [1] });"#).contains("can't be kept"));
+        assert!(
+            err(r#"variable("x", #{ initial: 1 }); variable("X", #{ initial: 1 });"#)
+                .contains("two variables")
+        );
+    }
+
+    #[test]
+    fn the_clock_gives_time_weekday_and_sun() {
+        let get = |m: &Dynamic, k: &str| m.clone().cast::<Map>()[k].clone();
+        // A Tuesday evening.
+        let m = clock_map("2026-12-15 22:14", None);
+        assert_eq!(get(&m, "hour").as_int(), Ok(22));
+        assert_eq!(get(&m, "minute").as_int(), Ok(14));
+        assert_eq!(get(&m, "minutes").as_int(), Ok(22 * 60 + 14));
+        assert_eq!(get(&m, "weekday").as_int(), Ok(2));
+        assert_eq!(get(&m, "weekend").as_bool(), Ok(false));
+        assert_eq!(get(&m, "time").into_string().unwrap(), "22:14");
+        assert_eq!(get(&m, "date").into_string().unwrap(), "2026-12-15");
+        assert!(!m.clone().cast::<Map>().contains_key("sun_up"));
+        // With home: the sun (in local time, so only roughly checked).
+        let m = clock_map("2026-12-19 12:00", Some((59.91, 10.75)));
+        assert_eq!(get(&m, "weekend").as_bool(), Ok(true));
+        let (rise, set) = (
+            get(&m, "sunrise").as_int().unwrap(),
+            get(&m, "sunset").as_int().unwrap(),
+        );
+        assert!(
+            rise < set && set - rise > 5 * 60 && set - rise < 7 * 60,
+            "{rise} {set}"
+        );
+        // Polar night and midnight sun (Tromsø).
+        let m = clock_map("2026-12-21 12:00", Some((69.65, 18.96)));
+        assert_eq!(get(&m, "sun_up").as_bool(), Ok(false));
+        let m = clock_map("2026-06-21 01:00", Some((69.65, 18.96)));
+        assert_eq!(get(&m, "sun_up").as_bool(), Ok(true));
+        // In a rule.
+        let set = RuleSet::compile(
+            r#"rule("Night", #{ inputs: #{ t: clock() }, when: |i| i.t.hour >= 22 || i.t.hour < 6 });
+               trigger("Seven", #{ inputs: #{ t: clock(), b: value("B", "x") },
+                                   notify: |i| `at ${i.t.time}` });"#,
+        )
+        .unwrap();
+        assert_eq!(set.infos()[0].inputs[0].source, InputSource::Clock);
+        assert_eq!(
+            set.evaluate(0, &[Value::Text("2026-12-15 22:14".into())]),
+            Ok(true)
+        );
+        assert_eq!(
+            set.evaluate(0, &[Value::Text("2026-12-15 12:00".into())]),
+            Ok(false)
+        );
+        // The clock doesn't fire a trigger unless it is in `on`.
+        assert_eq!(set.trigger_infos()[0].on, ["b"]);
+    }
+}

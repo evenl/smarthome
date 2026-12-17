@@ -1,0 +1,39 @@
+# Copy this file to smarthome.toml and edit it.
+
+# Data sources: where device data comes from. Add one [[source]] per broker
+# or system; the type says what kind it is (currently: mqtt).
+[[source]]
+type = "mqtt"
+host = "192.168.1.10"
+# name = "mqtt"            # default: the type; must be unique among the sources
+# port = 1883              # default 1883
+# client_id = "smarthome"  # default: random per run; must be unique on the broker
+# username = "user"        # optional login
+# password = "secret"      # optional, requires username
+# zigbee2mqtt_base = "zigbee2mqtt"  # base topic used by Zigbee2MQTT
+
+[history]
+# Value changes of My devices are stored here.
+# backend = "sqlite"       # sqlite (default) | none
+# path = "history.db"      # sqlite: database file, relative to this file
+# retention_days = 365     # delete older changes; default: keep everything
+
+[daemon]
+# The daemon runs the data sources and history; frontends connect here.
+# socket = "smarthome.sock"  # Unix socket, relative to this file
+
+# The battery monitor (off unless turned on).
+# [batteries]
+# enabled = true
+
+# Where home is, for sunrise and sunset in automations (clock()).
+# [home]
+# latitude = 59.91    # degrees, north positive
+# longitude = 10.75   # degrees, east positive
+
+[log]
+# The notification log: levels error, warn, info, debug, trace.
+# file = "notifications.log"   # relative to this file; "" for no file
+# file_level = "debug"         # the least important entries written to the file
+# window_level = "info"        # the least important the main menu shows at first (l changes it)
+# max_size_mb = 10             # then the file is moved to <file>.1
