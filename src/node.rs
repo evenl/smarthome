@@ -16,6 +16,8 @@ pub enum Protocol {
     Zigbee2mqtt,
     /// Tasmota firmware (`tele/...`, `stat/...`).
     Tasmota,
+    /// Shelly devices (`shellies/<model>-<id>/...`, `<model>-<id>/...`).
+    Shelly,
     /// Any other topics: the device is the first two topic levels.
     #[serde(alias = "generic")]
     Plain,
@@ -27,6 +29,7 @@ impl Protocol {
         match self {
             Protocol::Zigbee2mqtt => "zigbee2mqtt",
             Protocol::Tasmota => "tasmota",
+            Protocol::Shelly => "shelly",
             Protocol::Plain => "plain",
         }
     }
@@ -36,6 +39,7 @@ impl Protocol {
         match self {
             Protocol::Zigbee2mqtt => "z2m",
             Protocol::Tasmota => "tasmota",
+            Protocol::Shelly => "shelly",
             Protocol::Plain => "plain",
         }
     }

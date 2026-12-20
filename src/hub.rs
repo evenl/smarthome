@@ -446,11 +446,20 @@ impl Hub {
                 values: Vec::new(),
             },
         };
+        // Adding values doesn't change what's recorded: values a model
+        // doesn't list aren't recorded, so they come in with history = false;
+        // a device without a model records everything, so a new entry keeps
+        // recording them.
+        let extends = !model.values.is_empty();
         let guessed: Vec<_> = node
             .properties
             .iter()
             .filter(|(k, _)| model.value(k).is_none() && *k != "availability")
             .filter_map(|(k, p)| crate::catalog::guess_spec(k, &p.value))
+            .map(|mut spec| {
+                spec.history = !extends;
+                spec
+            })
             .collect();
         if guessed.is_empty() {
             return Err(format!(
@@ -966,6 +975,7 @@ impl Hub {
         self.automations.rules = set.infos();
         self.automations.triggers = set.trigger_infos();
         self.automations.variables = set.variables().to_vec();
+        self.adopt_old_names();
         // Variables keep their value (or the saved one) if it still fits.
         let variables: Vec<(String, Value)> = set
             .variables()
@@ -1633,13 +1643,66 @@ impl Hub {
         }
     }
 
-    /// The rule named `name` (ignoring case), by index.
+    /// The rule named `name` (ignoring case), by index: its key
+    /// (`file/Name`), or its name if only one file has a rule of that name.
     fn rule_index(&self, name: &str) -> Result<usize, String> {
-        self.automations
-            .rules
+        let name = name.trim();
+        let rules = &self.automations.rules;
+        if let Some(i) = rules.iter().position(|r| r.name.eq_ignore_ascii_case(name)) {
+            return Ok(i);
+        }
+        let found: Vec<usize> = (0..rules.len())
+            .filter(|&i| rules[i].short.eq_ignore_ascii_case(name))
+            .collect();
+        match found.as_slice() {
+            [i] => Ok(*i),
+            [] => Err(format!("There is no rule \"{name}\"")),
+            _ => Err(format!(
+                "\"{name}\" is a rule in several files; name it as file/Name"
+            )),
+        }
+    }
+
+    /// States kept under a rule's or trigger's name from before names were
+    /// per file (`Light`, now `yttergang_lys/Light`) go on under its key,
+    /// when only one file has that name.
+    fn adopt_old_names(&mut self) {
+        fn adopt<'a>(
+            names: &mut [&mut String],
+            infos: impl Iterator<Item = (&'a String, &'a String)> + Clone,
+        ) {
+            let keys: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            for name in names.iter_mut() {
+                if infos.clone().any(|(key, _)| key == &**name) {
+                    continue;
+                }
+                let found: Vec<&String> = infos
+                    .clone()
+                    .filter(|(_, short)| short == &&**name)
+                    .map(|(key, _)| key)
+                    .collect();
+                if let [key] = found.as_slice()
+                    && !keys.contains(key)
+                {
+                    **name = (*key).clone();
+                }
+            }
+        }
+        let rules = self.automations.rules.iter().map(|r| (&r.name, &r.short));
+        let mut names: Vec<&mut String> =
+            self.rule_states.iter_mut().map(|s| &mut s.name).collect();
+        adopt(&mut names, rules);
+        let triggers = self
+            .automations
+            .triggers
             .iter()
-            .position(|r| r.name.eq_ignore_ascii_case(name.trim()))
-            .ok_or_else(|| format!("There is no rule \"{name}\""))
+            .map(|t| (&t.name, &t.short));
+        let mut names: Vec<&mut String> = self
+            .trigger_states
+            .iter_mut()
+            .map(|s| &mut s.name)
+            .collect();
+        adopt(&mut names, triggers);
     }
 
     /// Starts a rule's running delay over (`cancel`: ends it now, so the
@@ -2770,13 +2833,9 @@ fn save_variables(path: &Path, variables: &[(String, Value)]) -> anyhow::Result<
     Ok(())
 }
 
-/// False for values the model marks with `history = false`.
+/// Whether a value is recorded: see [`crate::catalog::Recognition::records`].
 fn wants_history(node: &Node, key: &str) -> bool {
-    node.recognition
-        .model
-        .as_ref()
-        .and_then(|m| m.value(key))
-        .is_none_or(|spec| spec.history)
+    node.recognition.records(key)
 }
 
 #[cfg(test)]
@@ -3691,13 +3750,14 @@ mod tests {
         // Written after what was there, and read back as the device's model.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# my own entries\n"), "{text}");
-        assert!(text.contains(r#"{ key = "led", type = "bool", true_value = "ON", false_value = "OFF" },  # guessed"#), "{text}");
+        // Not recorded before, so not after: history = false.
+        assert!(text.contains(r#"{ key = "led", type = "bool", true_value = "ON", false_value = "OFF", history = false },  # guessed"#), "{text}");
         assert!(
-            text.contains(r#"{ key = "level", type = "number" },  # guessed"#),
+            text.contains(r#"{ key = "level", type = "number", history = false },  # guessed"#),
             "{text}"
         );
         assert!(
-            text.contains(r#"{ key = "mode", type = "text" },  # guessed"#),
+            text.contains(r#"{ key = "mode", type = "text", history = false },  # guessed"#),
             "{text}"
         );
         let model = h.nodes["z2m:pir"].recognition.model.clone().unwrap();
@@ -3724,7 +3784,76 @@ mod tests {
                 .unwrap_err()
                 .contains("in its model already")
         );
+
+        // A device without a model records everything; a new entry for it
+        // keeps doing so.
+        h.mqtt("shellies/shellyrgbw2-ABC123/color/0", b"on");
+        assert!(
+            h.nodes["shelly:shellyrgbw2-ABC123"]
+                .recognition
+                .model
+                .is_none()
+        );
+        h.add_to_model("shelly:shellyrgbw2-ABC123").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(r#"{ key = "color/0", type = "bool", true_value = "ON", false_value = "OFF" },  # guessed"#),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_modeled_values_are_recorded() {
+        let mut h = hub();
+        h.history = Some(memory_history());
+        h.mqtt(
+            "zigbee2mqtt/bridge/devices",
+            br#"[{"type":"EndDevice","friendly_name":"pir","definition":{"vendor":"Aqara","model":"RTCGQ11LM"}}]"#,
+        );
+        h.request(Request::AddDevice {
+            id: "z2m:pir".into(),
+            name: "pir".into(),
+            location: None,
+        })
+        .unwrap();
+        // occupancy is modeled; linkquality is modeled with history = false;
+        // mystery isn't in the model; availability is always recorded.
+        h.mqtt(
+            "zigbee2mqtt/pir",
+            br#"{"occupancy":true,"linkquality":80,"mystery":1}"#,
+        );
+        h.mqtt("zigbee2mqtt/pir/availability", br#"{"state":"online"}"#);
+        // A device without a model: everything.
+        h.mqtt("home/thing/x", b"1");
+        h.request(Request::AddDevice {
+            id: "plain:home/thing".into(),
+            name: "thing".into(),
+            location: None,
+        })
+        .unwrap();
+        h.mqtt("home/thing/x", b"2");
+        h.history().unwrap().flush();
+        let keys = |h: &Hub, id: &str| -> Vec<String> {
+            let history = h.history().unwrap();
+            history
+                .keys(id)
+                .unwrap()
+                .into_iter()
+                .map(|k| k.key)
+                .collect()
+        };
+        assert_eq!(keys(&h, "z2m:pir"), ["availability", "occupancy"]);
+        assert_eq!(keys(&h, "plain:home/thing"), ["x"]);
+        let r = &h.nodes["z2m:pir"].recognition;
+        assert_eq!(
+            r.not_recorded("mystery").as_deref(),
+            Some("mystery isn't in the model of Aqara RTCGQ11LM, so it isn't recorded")
+        );
+        assert_eq!(
+            r.not_recorded("linkquality").as_deref(),
+            Some("linkquality isn't recorded (history = false in the catalog)")
+        );
     }
 
     const FREEZER: &str = r#"
@@ -3768,10 +3897,11 @@ mod tests {
         h
     }
 
+    /// A rule's status, by its key or (in tests) its name.
     fn status(h: &Hub, name: &str) -> RuleStatus {
         h.rule_states()
             .iter()
-            .find(|s| s.name == name)
+            .find(|s| s.name == name || s.name.ends_with(&format!("/{name}")))
             .unwrap()
             .status
     }
@@ -3968,6 +4098,13 @@ mod tests {
             text.contains("[[rule]]") && text.contains("until"),
             "{text}"
         );
+        // Kept by a version from before names were per file: under the
+        // plain names. They carry over.
+        assert!(text.contains(r#"name = "light/Light""#), "{text}");
+        let old = text
+            .replace(r#"name = "light/Light""#, r#"name = "Light""#)
+            .replace(r#"name = "light/Count""#, r#"name = "Count""#);
+        std::fs::write(dir.join(STATE_FILE), old).unwrap();
 
         // Restarted within the delay: still on, nothing sent, counts kept.
         let mut h = start(5 * 60_000);
@@ -3992,7 +4129,7 @@ mod tests {
         assert!(
             h.notifications().iter().any(|n| n
                 .text
-                .starts_with("Light turned off (its delay ran out at")
+                .starts_with("light/Light turned off (its delay ran out at")
                 && n.text.ends_with("while the daemon was stopped)")),
             "{:?}",
             h.notifications()
@@ -4073,22 +4210,72 @@ mod tests {
             "{kitchen:?}"
         );
         assert!(snapshot.automations.files[2].error.is_none());
-        // A file that doesn't fit with the others is left out alone.
-        write("clash.rhai", FREEZER, 3000);
+        // The same rule names in another file are fine: names are per file.
+        let before = h.snapshot().automations.rules.len();
+        write(
+            "clash.rhai",
+            r#"rule("Freezer warm", #{ inputs: #{ t: value("Kitchen/Freezer", "temperature") },
+                                       when: |i| i.t > 0 });"#,
+            3000,
+        );
         h.on_tick();
         let snapshot = h.snapshot();
-        assert_eq!(snapshot.automations.rules.len(), 3);
-        let clash = &snapshot.automations.files[0];
-        assert_eq!(clash.name, "clash.rhai");
+        assert_eq!(snapshot.automations.rules.len(), before + 1);
+        let clash = snapshot
+            .automations
+            .files
+            .iter()
+            .find(|f| f.name == "clash.rhai");
+        assert!(clash.unwrap().error.is_none(), "{clash:?}");
+        // A new file that would make a running file's reference mean
+        // several rules is the one left out (more.rhai uses "Alarm").
+        write(
+            "alarm2.rhai",
+            r#"rule("Alarm", #{ inputs: #{ t: value("Kitchen/Freezer", "temperature") },
+                                when: |i| true });"#,
+            3500,
+        );
+        h.on_tick();
+        let snapshot = h.snapshot();
+        assert_eq!(snapshot.automations.rules.len(), before + 1);
+        let alarm2 = snapshot
+            .automations
+            .files
+            .iter()
+            .find(|f| f.name == "alarm2.rhai")
+            .unwrap();
         assert!(
-            clash
+            alarm2
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("also defined in kitchen.rhai"),
-            "{clash:?}"
+                .contains("in more.rhai mean several rules"),
+            "{alarm2:?}"
+        );
+        std::fs::remove_file(folder.join("alarm2.rhai")).unwrap();
+        // A file that doesn't fit with the others is left out alone: here
+        // a name that two other files have, without saying which.
+        write(
+            "which.rhai",
+            r#"rule("Which", #{ inputs: #{ w: rule_state("Freezer warm") }, when: |i| i.w });"#,
+            4000,
+        );
+        h.on_tick();
+        let snapshot = h.snapshot();
+        assert_eq!(snapshot.automations.rules.len(), before + 1);
+        let which = snapshot
+            .automations
+            .files
+            .iter()
+            .find(|f| f.name == "which.rhai")
+            .unwrap();
+        assert!(
+            which.error.as_ref().unwrap().contains("several files"),
+            "{which:?}"
         );
         // A removed file's rules go.
+        std::fs::remove_file(folder.join("which.rhai")).unwrap();
+        std::fs::remove_file(folder.join("clash.rhai")).unwrap();
         std::fs::remove_file(folder.join("more.rhai")).unwrap();
         h.on_tick();
         assert_eq!(h.snapshot().automations.rules.len(), 2);
@@ -4221,7 +4408,7 @@ mod tests {
         h.advance(8 * 60_000);
         assert_eq!(
             reset(&mut h, false),
-            Ok(Reply::Done("Restarted the delay of Warm".into()))
+            Ok(Reply::Done("Restarted the delay of test/Warm".into()))
         );
         h.advance(8 * 60_000);
         assert_eq!(status(&h, "Warm"), RuleStatus::Off);
@@ -4235,7 +4422,7 @@ mod tests {
         assert_eq!(status(&h, "Warm"), RuleStatus::On);
         assert_eq!(
             reset(&mut h, true),
-            Ok(Reply::Done("Ended the delay of Warm".into()))
+            Ok(Reply::Done("Ended the delay of test/Warm".into()))
         );
         assert_eq!(status(&h, "Warm"), RuleStatus::Off);
         assert!(open(&h).is_empty());
@@ -4276,7 +4463,7 @@ mod tests {
         // Snoozing hides it for an hour, without repeats meanwhile.
         assert_eq!(
             h.request(Request::SnoozeNotification { id }),
-            Ok(Reply::Done("Snoozed Warm for 1h".into()))
+            Ok(Reply::Done("Snoozed test/Warm for 1h".into()))
         );
         assert!(open(&h).is_empty());
         assert!(h.rule_states()[0].next_notice.unwrap() > next);
@@ -4510,9 +4697,9 @@ mod tests {
         };
         let got = entries(&h);
         for want in [
-            (Level::Debug, "Warm turned on".to_string()),
+            (Level::Debug, "test/Warm turned on".to_string()),
             (Level::Warn, "Freezer warm".to_string()),
-            (Level::Debug, "Battery fired".to_string()),
+            (Level::Debug, "test/Battery fired".to_string()),
             (Level::Debug, "Battery 80.0".to_string()),
         ] {
             assert!(got.contains(&want), "{want:?} in {got:?}");
@@ -4594,13 +4781,13 @@ mod tests {
             .map(|n| (n.level, n.text.clone()))
             .collect();
         assert!(
-            texts.contains(&(Level::Trace, "Warm: t = -12 → false".into())),
+            texts.contains(&(Level::Trace, "test/Warm: t = -12 → false".into())),
             "{texts:?}"
         );
         assert!(
             texts.contains(&(
                 Level::Error,
-                "Bad: No device \"Nowhere\" in My devices".into()
+                "test/Bad: No device \"Nowhere\" in My devices".into()
             )),
             "{texts:?}"
         );
@@ -4726,13 +4913,14 @@ mod tests {
             .map(|n| (n.level, n.text.clone()))
             .collect();
         assert!(
-            log.contains(&(Level::Debug, "Light sent Hall/Lamp state = ON".into())),
+            log.contains(&(Level::Debug, "test/Light sent Hall/Lamp state = ON".into())),
             "{log:?}"
         );
         assert!(
             log.contains(&(
                 Level::Error,
-                "Wrong: occupancy of Hall/Motion can't be set (the catalog says read only)".into()
+                "test/Wrong: occupancy of Hall/Motion can't be set (the catalog says read only)"
+                    .into()
             )),
             "{log:?}"
         );
@@ -4754,7 +4942,7 @@ mod tests {
         assert!(
             h.notifications()
                 .iter()
-                .any(|n| n.text == "Light: paused, didn't send Hall/Lamp state = ON"),
+                .any(|n| n.text == "test/Light: paused, didn't send Hall/Lamp state = ON"),
         );
         // By hand works while paused.
         let r = h

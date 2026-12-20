@@ -109,10 +109,44 @@ pub struct Recognition {
     pub model: Option<Arc<DeviceModel>>,
 }
 
+/// Keys that say whether a device is online; always recorded.
+const AVAILABILITY_KEYS: [&str; 3] = ["availability", "online", "LWT"];
+
 impl Recognition {
     /// Modeled values; empty when the device has no model.
     pub fn values(&self) -> &[ValueSpec] {
         self.model.as_ref().map_or(&[], |m| &m.values)
+    }
+
+    /// Whether the value `key` is recorded in history: a device whose model
+    /// lists values records those (unless `history = false`), one without
+    /// records everything. Online state is always recorded.
+    pub fn records(&self, key: &str) -> bool {
+        self.not_recorded(key).is_none()
+    }
+
+    /// Why the value `key` isn't recorded in history, if it isn't.
+    pub fn not_recorded(&self, key: &str) -> Option<String> {
+        let values = self.values();
+        if values.is_empty() {
+            return None;
+        }
+        match values.iter().find(|v| v.key == key) {
+            Some(v) if v.history => None,
+            Some(_) => Some(format!(
+                "{key} isn't recorded (history = false in the catalog)"
+            )),
+            None if AVAILABILITY_KEYS.contains(&key) => None,
+            None => {
+                let model = self.model.as_ref().map_or(String::new(), |m| {
+                    format!("{} {}", m.vendor.as_deref().unwrap_or(""), m.model)
+                });
+                Some(format!(
+                    "{key} isn't in the model of {}, so it isn't recorded",
+                    model.trim()
+                ))
+            }
+        }
     }
 }
 
@@ -510,6 +544,15 @@ mod tests {
         c.update(&mut n);
         assert_eq!(n.recognition.kind, DeviceKind::Plug);
         assert_eq!(n.recognition.product.as_deref(), Some("Shelly Plug S"));
+
+        let mut n = node(
+            Protocol::Plain,
+            "shellydimmerg3-dcb4d9c25114",
+            &[("vendor", "Shelly"), ("model", "shellydimmerg3")],
+        );
+        c.update(&mut n);
+        assert_eq!(n.recognition.kind, DeviceKind::Dimmer);
+        assert_eq!(n.recognition.product.as_deref(), Some("Shelly Dimmer Gen3"));
     }
 
     #[test]

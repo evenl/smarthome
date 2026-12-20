@@ -346,6 +346,44 @@ mod tests {
     }
 
     #[test]
+    fn values_not_recorded_are_marked() {
+        let mut t = lamp();
+        t.message(
+            "zigbee2mqtt/hall_lamp",
+            br#"{"brightness":20,"linkquality":90,"effect_speed":4}"#,
+        );
+        t.app.screen = Screen::MyDevices;
+        t.app.devices_index = t
+            .app
+            .device_order()
+            .iter()
+            .position(|&i| t.app.selected[i].id == "z2m:hall_lamp")
+            .unwrap();
+        let screen = t.render(140, 40);
+        let line = |key: &str| {
+            screen
+                .lines()
+                .find(|l| l.contains(&format!("│{key} ")) || l.contains(&format!(" {key} ")))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(screen.contains("⊘ not in history"), "{screen}");
+        // history = false in the model, and not in the model: not recorded.
+        assert!(line("linkquality").contains('⊘'), "{screen}");
+        assert!(line("effect_speed").contains('⊘'), "{screen}");
+        assert!(!line("brightness").contains('⊘'), "{screen}");
+
+        // Its graph says why there are no new values.
+        t.app.history_backend = Some("memory".into());
+        t.app
+            .open_history_for("z2m:hall_lamp", Some("effect_speed"));
+        assert_eq!(
+            t.app.notice.as_deref(),
+            Some("effect_speed isn't in the model of Philips 8718696449691, so it isn't recorded")
+        );
+    }
+
+    #[test]
     fn devices_can_be_set_by_hand() {
         let mut t = lamp();
         t.app.screen = Screen::MyDevices;

@@ -276,6 +276,39 @@ pub struct HistoryView {
     pub loaded: bool,
     /// The newest history request; older answers are ignored.
     request: Option<u64>,
+    /// What drawing keeps between frames.
+    pub cache: DrawCache,
+}
+
+/// What drawing a history view keeps between frames: the changes table's
+/// first row shown, and the graph's points. Not part of what the view is, so
+/// views compare equal whatever it holds; new data clears it.
+#[derive(Default)]
+pub struct DrawCache {
+    pub offset: std::cell::Cell<usize>,
+    /// The graph for a width and value model (the key), if there is one.
+    pub(crate) chart: std::cell::RefCell<Option<(String, Option<crate::ui::history::Points>)>>,
+}
+
+impl Clone for DrawCache {
+    fn clone(&self) -> Self {
+        Self {
+            offset: self.offset.clone(),
+            chart: self.chart.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for DrawCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DrawCache")
+    }
+}
+
+impl PartialEq for DrawCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl HistoryView {
@@ -296,6 +329,7 @@ impl HistoryView {
             truncated: false,
             loaded: true,
             request: None,
+            cache: DrawCache::default(),
         }
     }
 
@@ -320,6 +354,7 @@ impl HistoryView {
         self.error = page.error;
         self.loaded = true;
         self.scroll = self.scroll.min(self.rows.len().saturating_sub(1));
+        self.cache = DrawCache::default();
     }
 }
 
@@ -2233,6 +2268,16 @@ impl App {
             self.notice = Some("Add the device to My devices to record its history".into());
             return;
         }
+        // Older values may have been recorded before; show them, but say why
+        // there are no new ones.
+        if let Some(key) = key
+            && let Some(reason) = self
+                .nodes
+                .get(device_id)
+                .and_then(|n| n.recognition.not_recorded(key))
+        {
+            self.notice = Some(reason);
+        }
         let mut view = HistoryView::new(device_id.to_string(), self.history_range);
         view.loaded = false;
         if key.is_some() {
@@ -4036,7 +4081,7 @@ mod tests {
         t.message("home/thing/x", b"1");
         for (id, name) in [
             ("plain:home/thing", "Zeta"),
-            ("plain:shellies/shellyplug-s-A1", "Alpha"),
+            ("shelly:shellyplug-s-A1", "Alpha"),
             ("z2m:pir", "Mid"),
         ] {
             t.hub

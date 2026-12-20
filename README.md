@@ -286,22 +286,77 @@ Node IDs must be unique across sources, so use a prefix of your own (`rest:`).
 
 A device has two levels: its **source**, the transport it comes over (the
 `[[source]]` connection, here an MQTT broker), and its **protocol**, how its
-messages are laid out on that broker. An MQTT source knows three protocols:
+messages are laid out on that broker. An MQTT source hands every message to
+its **detectors**, one per protocol, in this order; the first that claims the
+topic handles it:
 
-| Protocol | Topics | Node ID |
+| Detector / protocol | Topics | Node ID |
 |---|---|---|
 | `zigbee2mqtt` | `zigbee2mqtt/bridge/devices`, `zigbee2mqtt/<name>[/availability]` | `z2m:<name>` |
 | `tasmota` | `tasmota/discovery/<mac>/config`, `tele/<t>/...`, `stat/<t>/...` | `tasmota:<t>` |
-| `plain` (anything else) | first two topic levels, e.g. `shellies/shelly1-ABC/relay/0` | `plain:shellies/shelly1-ABC` |
+| `shelly` | Gen1: `shellies/<model>-<id>/...`; Gen2 and later: `<model>-<12 hex digits>/...` | `shelly:<model>-<id>` |
+| `plain` (anything else) | first two topic levels, e.g. `home/sensor1/temp` | `plain:home/sensor1` |
+
+All detectors are on by default. To use only some, list them in the
+`[[source]]` (`generic` also means `plain`); the order stays the one above:
+
+```toml
+detectors = ["zigbee2mqtt", "shelly", "plain"]
+```
+
+Without the `shelly` detector, Shelly topics become plain devices.
 
 Both are saved with each device in `devices.toml` (`protocol`, and `source` by
 its name) and shown in its details. A `devices.toml` from before (`backend`,
-`generic`, IDs starting with `mqtt:`) is converted when the daemon starts, its
-battery monitors included; the original is kept as `devices.toml.bak`. History
-recorded under an old `mqtt:` ID stays in the database but isn't shown.
+`generic`, IDs starting with `mqtt:`, Shellys as `plain:shellies/...`) is
+converted when the daemon starts, its battery monitors included; the original
+is kept as `devices.toml.bak`. History recorded under an old ID stays in the
+database but isn't shown.
 
 Payloads become key/value pairs: JSON is flattened (`ENERGY.Power`, `POWER[0]`),
 plain payloads are stored under the rest of the topic (`relay/0 = on`).
+Commands (`zigbee2mqtt/<name>/set`, `cmnd/...`, a Shelly's `.../command`) are
+not values and are ignored.
+
+#### Shelly
+
+A Shelly is `shelly:<model>-<id>`, with the device's own ID, so changing its
+topic prefix keeps it the same device (name, location, history). The model
+(`shellydimmer2`, `shellydimmerg3`) is taken from that ID and used to find the
+device in the catalog. `<prefix>/online` sets the device online or offline.
+
+- **Gen1** devices publish under `shellies/<model>-<id>/`. Values are keyed by
+  the rest of the topic (`relay/0 = on`, `light/0/power`). On connecting, the
+  daemon sends `announce` to `shellies/command`; the answers
+  (`shellies/announce`) add the product code (`SHDM-2`), IP address, MAC and
+  firmware version to the device's details.
+- **Gen2 and later** (Plus, Pro, Gen3, ...) publish under a topic prefix: by
+  default their device ID, but it can be set to anything, with any number of
+  levels. The daemon learns which device a prefix belongs to:
+  - from `src` in the device's notifications (`<prefix>/events/rpc`), which is
+    always its device ID;
+  - by asking: an unknown `<x>/online` with `true`/`false` (retained, so every
+    device's arrives right after connecting) is held back for up to 3 seconds
+    while `Shelly.GetDeviceInfo` is sent to `<x>/rpc`. If a Shelly answers,
+    `<x>` is its prefix; otherwise the message is passed on to the next
+    detector. Each prefix is asked once per connection, devices with the
+    default prefix too, for their details: product code (`S3DM-0010WW`),
+    generation, firmware version, MAC and topic prefix.
+
+  Their values are named `<component>.<field>` (`light:0.output`,
+  `light:0.brightness`, `wifi.rssi`), whether they come from
+  `status/<component>` ("Generic status update over MQTT") or from RPC
+  notifications on `events/rpc`; a button press becomes
+  `input:0.event = single_push`. RPC requests and replies (`.../rpc`, the
+  daemon's questions included), `<prefix>/command/...` and the debug log are
+  not values. Such a device is controlled with JSON-RPC:
+
+  ```rhai
+  publish("shellydimmerg3-dcb4d9c25114/rpc", |i| #{
+      id: 1, src: "smarthome", method: "Light.Set",
+      params: #{ id: 0, on: true, brightness: 80, transition_duration: 5.0 },
+  })
+  ```
 
 ## History
 
@@ -311,8 +366,19 @@ reported again unchanged is not written. Raw values are stored (e.g. `ON`), so
 model changes also apply to old data. Recording starts when a device is added
 (with its current values) and runs while the daemon is running.
 
-- Values marked `history = false` in the catalog are not stored. The built-in
-  catalog does this for `linkquality` (signal strength).
+- Which values are stored:
+  - A device whose catalog entry lists values stores those, except the ones
+    marked `history = false`. The built-in catalog does this for noisy values
+    such as `linkquality` (signal strength), uptime and memory counters.
+  - Values that aren't in its model ("not in model") are **not** stored. Add
+    them to the model (`M`, then remove `history = false`) to store them.
+  - A device without a catalog entry (a plain topic, an unknown device) stores
+    everything: there's no model to choose from.
+  - Online state (`availability`, `online`, `LWT`) is always stored.
+
+  In the Values box of My devices, values that aren't stored are marked `⊘`
+  ("⊘ not in history" in its title), and opening the graph of one says why;
+  values stored before still show.
 - Choose the backend and keep the database small in `smarthome.toml`:
 
   ```toml
@@ -356,7 +422,7 @@ contact, remote, repeater) from its vendor and model:
 3. **Properties**: what the device reports (`occupancy`, `contact`, `action`, ...).
 
 Vendor/model come from Zigbee2MQTT's device list, Tasmota's discovery message
-(module name) and Shelly's topic (`shellies/<model>-<id>`).
+(module name) and the Shelly's device ID (`<model>-<id>`, from its topic, notifications or `Shelly.GetDeviceInfo`).
 
 ## Device models
 
@@ -365,14 +431,18 @@ what type each one is. The details panel then shows each value typed, with its
 unit, and flags values that don't fit the model (wrong type, outside the range,
 unknown enum value). Set `history = false` on a value to keep it out of the
 history. Values the device hasn't reported yet show as `—`, and
-values the device sends that aren't in the model are listed under "not in model".
+values the device sends that aren't in the model are listed under "not in model"
+(they aren't recorded, see [History](#history)).
 That heading names the model that lacks them (vendor and model, e.g.
 "2 values · Aqara RTCGQ11LM"), and each such value shows a guessed type
 (`number?`, `bool?`, `text?`) from what the device sent.
 
 `M` on My devices adds them to the model: it appends an entry for that vendor
 and model to your `catalog.toml` (created if missing) with the model's values
-plus the missing ones, typed by that guess and marked `# guessed`. Being later
+plus the missing ones, typed by that guess and marked `# guessed`. Adding them
+doesn't change what's recorded: they come in with `history = false` (remove it
+to record one), except in a new entry for a device that had no model, which was
+recording everything already. Being later
 in the file, it wins over the built-in entry and any earlier one of yours, and
 it applies at once to every device of that model. Then refine it by hand: a
 unit, a range, an enum's `values`, `access = "readwrite"` for what can be set.
@@ -426,8 +496,8 @@ The daemon picks up where it was:
 - **Device values:** each device of My devices gets its last recorded values
   from the history (with their original time), so values, battery levels and
   rules are there at once instead of waiting for every device to report.
-  A device's next message replaces them. Values with `history = false` and
-  devices not in My devices aren't recorded, so they come back only when
+  A device's next message replaces them. Values that aren't recorded (see
+  [History](#history)) and devices not in My devices aren't, so they come back only when
   reported. Without a history (`[history] enabled = false`) nothing is restored.
   Triggers don't fire on restored values: they aren't new messages.
 - **Rules and triggers:** their states are kept in `automation_state.toml`
@@ -491,13 +561,23 @@ rules over files as you like, e.g. one per room. (An `automations.rhai` next to
 the config, from before the folder, is no longer read; the Automations screen
 says so until you move it into the folder.)
 
-Rule names are shared by all files, so a rule can use a rule of another file
-with `rule_state`. A file with a mistake is reported on the Automations screen
+Rule and trigger names belong to their file, like variables: they only have
+to be unique within it, so several files can each have a `Light`, `Day` or
+`Movement`. In the log and in notifications a rule or trigger is named with its
+file (without `.rhai`), e.g. `yttergang_lys/Light turned on`; on the
+Automations screen it's listed by name under its file. `rule_state("Light")`
+and `restart: ["Light"]` mean the rule of that name in the same file; failing
+that, the one rule of that name in another file; if several other files have
+one, write which: `rule_state("bad_1etg/Light")`.
+
+A file with a mistake is reported on the Automations screen
 (with a ✖ at its name) and keeps its last good version running; the other files
-go on. A file that doesn't fit with the others (a rule or global name that
-another file already has, a reference to something that isn't there, rules of
-several files using each other in a loop) is left out and reported; files that
-were already running win over a new one.
+go on. A file that doesn't fit with the others (a global name that another file
+already has, a reference to something that isn't there or that means rules in
+several files, rules of several files using each other in a loop) is left out
+and reported; files that were already running win over a new one. (A new file
+whose rule would make a running file's `rule_state("Light")` mean several rules
+is the one left out.)
 
 A rule is a condition that is on or off; it declares its inputs, so the
 Automations screen can draw what it is connected to:
@@ -527,7 +607,8 @@ rule("Door opened while away", #{
 - `inputs`: `value(device, key)` is a value of a device. Name the device
   `"Location/Name"` as in My devices, or `"Name"` when only one device has
   that name; a device ID works too. `rule_state("name")` is true while that
-  rule is on, so rules can build on each other (not in a loop).
+  rule is on, so rules can build on each other (not in a loop); for a rule of
+  another file, see the names above.
 - `when`: a function from the inputs to `true` (on) or `false` (off). Numbers
   arrive as decimals (`21.0`), so `${i.temp}` shows `-3.0` for a whole number.
   Comparing values of different types (a text with a number) gives false.

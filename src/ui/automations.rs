@@ -52,12 +52,12 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     } else {
         let width = rules
             .iter()
-            .map(|r| (r.name.chars().count(), &r.file))
+            .map(|r| (r.short.chars().count(), &r.file))
             // Room for a trigger's count, e.g. " 12×".
             .chain(
                 triggers
                     .iter()
-                    .map(|t| (t.name.chars().count() + 4, &t.file)),
+                    .map(|t| (t.short.chars().count() + 4, &t.file)),
             )
             .map(|(name, file)| name.max(file.chars().count()) + 6)
             // A collapsed file: "▸ name  1 rule · 2 triggers ●".
@@ -316,11 +316,11 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App) {
             }
             AutomationEntry::Rule(i) => {
                 let status = app.rule_state(&a.rules[i].name).map(|s| s.status);
-                (status_dot(status), a.rules[i].name.clone())
+                (status_dot(status), a.rules[i].short.clone())
             }
             AutomationEntry::Trigger(i) => {
                 let t = &a.triggers[i];
-                (trigger_mark(app, t), t.name.clone())
+                (trigger_mark(app, t), t.short.clone())
             }
         };
         let mut spans = vec![Span::raw("   "), mark, Span::raw(" ")];
@@ -385,7 +385,7 @@ fn draw_file(f: &mut Frame, area: Rect, app: &App, n: usize) {
         let status = state.map(|s| s.status);
         let mut spans = vec![
             status_dot(status),
-            Span::raw(format!(" {}  ", r.name)),
+            Span::raw(format!(" {}  ", r.short)),
             Span::styled(status.map_or("–", |s| s.label()), status_color(status)),
         ];
         if let Some(e) = state.and_then(|s| s.error.as_ref()) {
@@ -395,7 +395,7 @@ fn draw_file(f: &mut Frame, area: Rect, app: &App, n: usize) {
     }
     for t in a.triggers.iter().filter(|t| t.file == file) {
         let state = app.trigger_state(&t.name);
-        let mut spans = vec![trigger_mark(app, t), Span::raw(format!(" {}", t.name))];
+        let mut spans = vec![trigger_mark(app, t), Span::raw(format!(" {}", t.short))];
         if let Some(s) = state.filter(|s| s.count > 0) {
             spans.push(Span::styled(format!("  {}×", s.count), Color::DarkGray));
         }
@@ -534,7 +534,7 @@ fn draw_group(f: &mut Frame, area: Rect, app: &App) {
                     reads(&r.inputs)
                 }
             })
-            .map(|r| r.name.clone())
+            .map(|r| r.label(group.as_deref()).to_string())
             .chain(
                 a.triggers
                     .iter()
@@ -545,7 +545,7 @@ fn draw_group(f: &mut Frame, area: Rect, app: &App) {
                             reads(&t.inputs)
                         }
                     })
-                    .map(|t| t.name.clone()),
+                    .map(|t| t.label(group.as_deref()).to_string()),
             )
             .collect()
     };
@@ -673,6 +673,7 @@ fn draw_variable(f: &mut Frame, area: Rect, app: &App, index: usize) {
     lines.push(row("Scope", Span::raw(scope)));
     lines.push(row("Initial", Span::raw(v.initial.to_string())));
     let triggers = &app.automations.triggers;
+    let here = app.scope_file();
     let reads = |inputs: &[RuleInput]| {
         inputs
             .iter()
@@ -682,12 +683,12 @@ fn draw_variable(f: &mut Frame, area: Rect, app: &App, index: usize) {
         let names: Vec<&str> = rules
             .iter()
             .filter(|r| rule(r))
-            .map(|r| r.name.as_str())
+            .map(|r| r.label(here.as_deref()))
             .chain(
                 triggers
                     .iter()
                     .filter(|t| trigger(t))
-                    .map(|t| t.name.as_str()),
+                    .map(|t| t.label(here.as_deref())),
             )
             .collect();
         if names.is_empty() {
@@ -827,7 +828,7 @@ fn draw_rule(f: &mut Frame, area: Rect, app: &App, index: usize) {
         }
         None => lines.push(Line::raw("Not worked out yet").dim()),
     }
-    let title = format!(" {} ", rule.name);
+    let title = format!(" {} ", rule.short);
     // The diagram isn't wrapped (that would break its lines): it is cut at
     // the right edge.
     f.render_widget(
@@ -870,7 +871,7 @@ fn draw_trigger(f: &mut Frame, area: Rect, app: &App, index: usize) {
         does.push("notifies".into());
     }
     if !trigger.restarts.is_empty() {
-        does.push(format!("restarts {}", trigger.restarts.join(", ")));
+        does.push(format!("restarts {}", restart_names(app, trigger)));
     }
     if !trigger.sends.is_empty() {
         does.push(format!("sends {}", trigger.sends.join(", ")));
@@ -898,7 +899,7 @@ fn draw_trigger(f: &mut Frame, area: Rect, app: &App, index: usize) {
         }
         None => lines.push(Line::raw("Not worked out yet").dim()),
     }
-    let title = format!(" Trigger {} ", trigger.name);
+    let title = format!(" Trigger {} ", trigger.short);
     f.render_widget(
         Paragraph::new(lines).block(super::block(title, false)),
         area,
@@ -917,7 +918,7 @@ fn trigger_diagram(app: &App, index: usize) -> Block {
     };
     let mut center = vec![
         Span::styled(
-            format!("[ {} ]", trigger.name),
+            format!("[ {} ]", trigger.short),
             Style::new().fg(color).bold(),
         ),
         Span::styled(" ↯", color),
@@ -940,7 +941,7 @@ fn trigger_diagram(app: &App, index: usize) -> Block {
         does.push("notify".into());
     }
     if !trigger.restarts.is_empty() {
-        does.push(format!("restart {}", trigger.restarts.join(", ")));
+        does.push(format!("restart {}", restart_names(app, trigger)));
     }
     if !trigger.sends.is_empty() {
         does.push(format!("send {}", trigger.sends.join(", ")));
@@ -994,24 +995,49 @@ fn draw_map(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+/// The rules a trigger restarts, by name in their file, else with it.
+fn restart_names(app: &App, trigger: &TriggerInfo) -> String {
+    let here = Some(trigger.file.as_str());
+    trigger
+        .restarts
+        .iter()
+        .map(|key| {
+            app.automations
+                .rules
+                .iter()
+                .find(|r| &r.name == key)
+                .map_or(key.as_str(), |r| r.label(here))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// How an input is labelled in the diagram; a variable names the rules
 /// that set it, e.g. "variable door_opens ← Door opened".
 fn input_label(app: &App, source: &InputSource) -> String {
+    let here = app.scope_file();
     let InputSource::Variable(name) = source else {
-        return source.label();
+        return match source {
+            // Another rule: by name in its own file, else with its file.
+            InputSource::Rule(key) => match app.automations.rules.iter().find(|r| &r.name == key) {
+                Some(r) => r.label(here.as_deref()).to_string(),
+                None => source.label(),
+            },
+            _ => source.label(),
+        };
     };
     let setters: Vec<&str> = app
         .automations
         .rules
         .iter()
         .filter(|r| r.sets_on.contains(name) || r.sets_off.contains(name))
-        .map(|r| r.name.as_str())
+        .map(|r| r.label(here.as_deref()))
         .chain(
             app.automations
                 .triggers
                 .iter()
                 .filter(|t| t.sets.contains(name))
-                .map(|t| t.name.as_str()),
+                .map(|t| t.label(here.as_deref())),
         )
         .collect();
     if setters.is_empty() {
@@ -1164,7 +1190,10 @@ fn rule_block(app: &App, index: usize, depth: usize) -> Block {
     let status = state.map(|s| s.status);
     let color = status_color(status);
     let mut center = vec![
-        Span::styled(format!("[ {} ]", rule.name), Style::new().fg(color).bold()),
+        Span::styled(
+            format!("[ {} ]", rule.label(app.scope_file().as_deref())),
+            Style::new().fg(color).bold(),
+        ),
         Span::raw(" "),
         status_dot(status),
         Span::styled(format!(" {}", status.map_or("?", RuleStatus::label)), color),
@@ -1428,18 +1457,18 @@ mod tests {
         t.key(KeyCode::Char('r'));
         assert_eq!(
             t.app.notice.as_deref(),
-            Some("Restarted the delay of Door open long")
+            Some("Restarted the delay of test/Door open long")
         );
         t.key(KeyCode::Char('c'));
         assert_eq!(
             t.app.notice.as_deref(),
-            Some("Ended the delay of Door open long")
+            Some("Ended the delay of test/Door open long")
         );
         assert!(t.render(140, 24).contains("[ Door open long ] ● on"));
         t.key(KeyCode::Char('c'));
         assert_eq!(
             t.app.notice.as_deref(),
-            Some("Door open long has no timer running")
+            Some("test/Door open long has no timer running")
         );
     }
 
@@ -1586,6 +1615,61 @@ mod tests {
         t.key(KeyCode::Down);
         let screen = t.render(140, 30);
         assert!(screen.contains("its file, doors.rhai"), "{screen}");
+    }
+
+    #[test]
+    fn the_same_names_in_two_files() {
+        let mut t = harness();
+        let light = |when: &str| {
+            format!(
+                r#"rule("Light", #{{ inputs: #{{ d: value("Front door", "contact") }}, when: |i| {when} }});"#
+            )
+        };
+        let (set, errors) = RuleSet::compile_files(&[
+            ("hall.rhai", &light("true")),
+            (
+                "bath.rhai",
+                &format!(
+                    "{}\n{}",
+                    light("false"),
+                    r#"rule("Both", #{ inputs: #{ h: rule_state("hall/Light"), b: rule_state("Light") },
+                                       when: |i| i.h && i.b });"#
+                ),
+            ),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+        t.hub.use_rules(set);
+        t.hub.mqtt("tele/front/door", b"x");
+        t.pump();
+        t.app.screen = Screen::Automations;
+        // Each file lists its own Light by name, with its own state.
+        let keys: Vec<_> = t
+            .app
+            .automations
+            .rules
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(keys, ["hall/Light", "bath/Light", "bath/Both"]);
+        let both = t
+            .app
+            .automation_entries()
+            .iter()
+            .position(|(_, e)| *e == AutomationEntry::Rule(2))
+            .unwrap();
+        t.app.rules_index = both;
+        let screen = t.render(160, 30);
+        assert_eq!(
+            screen.matches("○ Light").count()
+                + screen.matches("● Light").count()
+                + screen.matches("◌ Light").count(),
+            2,
+            "{screen}"
+        );
+        assert!(!screen.contains("│   ○ hall/Light"), "{screen}");
+        // In bath.rhai's diagram: its own Light by name, hall's with its file.
+        assert!(screen.contains("[ hall/Light ]"), "{screen}");
+        assert!(screen.contains("[ Light ]"), "{screen}");
     }
 
     #[test]
@@ -1808,13 +1892,13 @@ mod tests {
         t.hub.use_rules(set);
         t.pump();
         t.app.screen = Screen::Automations;
-        assert!(!t.app.trigger_just_fired("Armed changed"));
+        assert!(!t.app.trigger_just_fired("test/Armed changed"));
         // Enter on the variable switches it, which fires the trigger.
         t.key(KeyCode::Tab);
         t.key(KeyCode::Enter);
         t.pump();
         assert_eq!(t.hub.trigger_states()[0].count, 1);
-        assert!(t.app.trigger_just_fired("Armed changed"));
+        assert!(t.app.trigger_just_fired("test/Armed changed"));
         let screen = t.render(140, 30);
         assert!(screen.contains("↯ Armed changed 1×"), "{screen}");
         t.key(KeyCode::Enter);

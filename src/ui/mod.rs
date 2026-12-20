@@ -4,7 +4,7 @@ mod automations;
 mod available;
 mod batteries;
 mod devices;
-mod history;
+pub(crate) mod history;
 mod locations;
 mod menu;
 
@@ -416,7 +416,10 @@ pub(crate) fn details(
     // Values section, separated from the device info by a titled rule.
     // On My devices, Tab gives it the keys to scroll it.
     let focused = app.values_focused && app.screen == Screen::MyDevices && saved.is_some();
-    let (keys, rows): (Vec<_>, Vec<_>) = value_rows(node).into_iter().unzip();
+    // Only My devices are recorded, so only they get the ⊘ marks.
+    let recording = saved.is_some();
+    let unrecorded = recording && node.properties.keys().any(|k| !node.recognition.records(k));
+    let (keys, rows): (Vec<_>, Vec<_>) = value_rows(node, recording).into_iter().unzip();
     let table_area = Block::new().borders(Borders::TOP).inner(values_area);
     let visible = (table_area.height as usize).saturating_sub(1).max(1);
     let selected = app.values_index.min(rows.len().saturating_sub(1));
@@ -450,6 +453,11 @@ pub(crate) fn details(
         }
         (true, false) => " click a value for its graph ",
     };
+    let legend = if unrecorded {
+        " ⊘ not in history "
+    } else {
+        ""
+    };
     let section = Block::new()
         .borders(Borders::TOP)
         .border_style(if focused {
@@ -458,6 +466,7 @@ pub(crate) fn details(
             Style::new().fg(Color::DarkGray)
         })
         .title(Span::styled(title, Style::new().bold()))
+        .title(Span::styled(legend, Style::new().fg(Color::Yellow).dim()))
         .title(Span::styled(hint, Style::new().dim()));
     f.render_widget(section, values_area);
 
@@ -504,13 +513,16 @@ pub(crate) fn details(
         rows,
         [
             Constraint::Length(key_width),
+            Constraint::Length(1),
             Constraint::Fill(1),
             Constraint::Length(type_width),
             Constraint::Length(4),
         ],
     )
-    .column_spacing(2)
-    .header(Row::new(vec!["Key", "Value", "Type", "Age"]).style(Style::new().dim().underlined()));
+    .column_spacing(1)
+    .header(
+        Row::new(vec!["Key", "", "Value", "Type", "Age"]).style(Style::new().dim().underlined()),
+    );
     f.render_widget(table, table_area);
 }
 
@@ -540,7 +552,9 @@ fn info_label(key: &str) -> String {
 /// Rows for the values table: modeled values first (typed and checked),
 /// then any other properties the device reports.
 /// Each row comes with the property key it shows (`None` for the separator).
-fn value_rows(node: &Node) -> Vec<(Option<String>, Row<'static>)> {
+/// `recording`: the device's history is recorded (it's in My devices), so
+/// values that aren't are marked ⊘.
+fn value_rows(node: &Node, recording: bool) -> Vec<(Option<String>, Row<'static>)> {
     let specs = node.recognition.values();
     let mut rows = Vec::new();
     for spec in specs {
@@ -566,10 +580,16 @@ fn value_rows(node: &Node) -> Vec<(Option<String>, Row<'static>)> {
                 }
             }
         };
+        let mark = if recording && !node.recognition.records(&spec.key) {
+            "⊘"
+        } else {
+            ""
+        };
         rows.push((
             Some(spec.key.clone()),
             Row::new(vec![
                 Cell::from(spec.key.clone()),
+                Cell::from(mark).style(Style::new().fg(Color::Yellow).dim()),
                 Cell::from(value).style(style),
                 Cell::from(spec.to_string()).style(Style::new().fg(Color::Cyan).dim()),
                 Cell::from(age_text).style(Style::new().dim()),
@@ -599,6 +619,7 @@ fn value_rows(node: &Node) -> Vec<(Option<String>, Row<'static>)> {
             None,
             Row::new(vec![
                 Cell::from("not in model").style(style),
+                Cell::from(""),
                 Cell::from(format!("{count} · {}", model.trim())).style(style),
                 Cell::from("M adds them").style(style),
             ]),
@@ -613,8 +634,14 @@ fn value_rows(node: &Node) -> Vec<(Option<String>, Row<'static>)> {
                 .map(|g| format!("{}?", g.ty_name()))
                 .unwrap_or_default()
         };
+        let mark = if recording && !node.recognition.records(k) {
+            "⊘"
+        } else {
+            ""
+        };
         let row = Row::new(vec![
             Cell::from(k.clone()),
+            Cell::from(mark).style(Style::new().fg(Color::Yellow).dim()),
             Cell::from(p.value.to_string()),
             Cell::from(guess).style(Style::new().fg(Color::Yellow).dim()),
             Cell::from(age(p.updated_at)).style(Style::new().dim()),

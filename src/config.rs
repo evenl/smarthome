@@ -175,6 +175,7 @@ impl Config {
                 username: old.username,
                 password: old.password,
                 zigbee2mqtt_base: base.unwrap_or_else(default_z2m_base),
+                detectors: None,
             };
             cfg.sources.insert(0, SourceConfig::Mqtt(mqtt));
         } else if cfg.discovery.is_some() {

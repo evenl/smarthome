@@ -118,7 +118,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
 
     // Room for about two points per chart column.
     let max_points = right.width.saturating_sub(12) as usize * 2;
-    match chart_points(view, spec.as_ref(), max_points.max(2)) {
+    match cached_chart_points(view, spec.as_ref(), max_points.max(2)) {
         Some(points) => {
             let [chart_area, table_area] =
                 Layout::vertical([Constraint::Percentage(55), Constraint::Min(5)]).areas(right);
@@ -209,7 +209,7 @@ fn draw_marked_graphs(f: &mut Frame, area: Rect, app: &App) {
                 .and_then(|m| m.value(&mark.key))
                 .cloned();
             let points = match (&mark.view.error, mark.view.loaded) {
-                (None, true) => chart_points(&mark.view, spec.as_ref(), max_points),
+                (None, true) => cached_chart_points(&mark.view, spec.as_ref(), max_points),
                 _ => None,
             };
             (mark, spec, points)
@@ -322,7 +322,9 @@ fn draw_all_changes(
         .max()
         .unwrap_or(3)
         .clamp(3, 30) as u16;
-    let rows = view.rows.iter().map(|s| {
+    // Only the rows that fit are built: there can be many.
+    let first = window(view, area);
+    let rows = visible(view, area, first).iter().map(|s| {
         let (value, style) = typed(&s.value, spec_of(&s.key).as_ref());
         Row::new(vec![
             Cell::from(time(s.ts)).style(Style::new().dim()),
@@ -349,13 +351,13 @@ fn draw_all_changes(
     .header(Row::new(vec!["Time", "Key", "Value"]).style(Style::new().dim().underlined()))
     .row_highlight_style(super::highlight(focused))
     .block(super::block(title, focused));
-    let mut state = TableState::default().with_selected(Some(view.scroll));
+    let mut state = TableState::default().with_selected(view.scroll.checked_sub(first));
     f.render_stateful_widget(table, area, &mut state);
     super::register_rows(
         app,
         super::inner(area),
         1,
-        state.offset(),
+        first,
         view.rows.len(),
         Target::HistoryChange,
     );
@@ -371,7 +373,10 @@ fn draw_value_changes(
     title: String,
 ) {
     let now = now_ms();
-    let rows = view.rows.iter().enumerate().map(|(i, s)| {
+    // Only the rows that fit are built: there can be 20 000.
+    let first = window(view, area);
+    let rows = visible(view, area, first).iter().enumerate().map(|(j, s)| {
+        let i = first + j;
         let (value, style) = typed(&s.value, spec);
         // Rows are newest first: the value lasted until the next newer change.
         let lasted = match i.checked_sub(1).and_then(|j| view.rows.get(j)) {
@@ -397,16 +402,61 @@ fn draw_value_changes(
     .header(Row::new(vec!["Time", "Value", "Lasted"]).style(Style::new().dim().underlined()))
     .row_highlight_style(super::highlight(focused))
     .block(super::block(title, focused));
-    let mut state = TableState::default().with_selected(Some(view.scroll));
+    let mut state = TableState::default().with_selected(view.scroll.checked_sub(first));
     f.render_stateful_widget(table, area, &mut state);
     super::register_rows(
         app,
         super::inner(area),
         1,
-        state.offset(),
+        first,
         view.rows.len(),
         Target::HistoryChange,
     );
+}
+
+/// Rows of a changes table that fit in `area` (inside its border, below the
+/// header).
+fn table_height(area: Rect) -> usize {
+    (area.height as usize).saturating_sub(3).max(1)
+}
+
+/// The first row to show in a changes table: the one shown before, moved
+/// just enough to keep the selected row (`view.scroll`) in sight.
+fn window(view: &HistoryView, area: Rect) -> usize {
+    let height = table_height(area);
+    let len = view.rows.len();
+    let mut first = view.cache.offset.get().min(len.saturating_sub(height));
+    if view.scroll < first {
+        first = view.scroll;
+    } else if view.scroll >= first + height {
+        first = view.scroll + 1 - height;
+    }
+    view.cache.offset.set(first);
+    first
+}
+
+/// The rows from `first` that fit in `area`.
+fn visible(view: &HistoryView, area: Rect, first: usize) -> &[Sample] {
+    let end = (first + table_height(area)).min(view.rows.len());
+    &view.rows[first.min(end)..end]
+}
+
+/// [`chart_points`], worked out once per view, width and value model: the
+/// screen is drawn several times a second, and there can be 20 000 changes.
+fn cached_chart_points(
+    view: &HistoryView,
+    spec: Option<&ValueSpec>,
+    max_points: usize,
+) -> Option<Points> {
+    let key = format!("{max_points}|{spec:?}");
+    if let Some((cached, points)) = &*view.cache.chart.borrow()
+        && *cached == key
+    {
+        return points.clone();
+    }
+    let points = chart_points(view, spec, max_points);
+    *view.cache.chart.borrow_mut() = Some((key, points.clone()));
+    points
 }
 
 /// A value typed by its model (with unit), or raw; red when it doesn't fit.
@@ -421,6 +471,7 @@ fn typed(value: &Value, spec: Option<&ValueSpec>) -> (String, Style) {
 }
 
 /// Chart data: (seconds since `from_ts`, y), oldest first.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Points {
     data: Vec<(f64, f64)>,
     is_bool: bool,
@@ -638,6 +689,68 @@ mod tests {
         v.from_ts = 0;
         v.to_ts = 10_000;
         v
+    }
+
+    #[test]
+    fn many_changes_draw_only_what_fits() {
+        let now = now_ms();
+        let mut app = App::new(String::new());
+        app.screen = crate::app::Screen::History;
+        let mut v = HistoryView::new("d".into(), 0);
+        v.keys = vec![crate::history::KeyStats {
+            key: "k".into(),
+            count: 20_000,
+            last_ts: now,
+        }];
+        v.key_index = 1;
+        // Newest first, one a second.
+        v.rows = (0..20_000)
+            .map(|i| sample(now - i * 1000, Value::Number((i % 7) as f64)))
+            .collect();
+        v.from_ts = now - 20_000_000;
+        v.to_ts = now;
+        v.total = 20_000;
+        let (newest, oldest) = (v.rows[0].ts, v.rows[19_999].ts);
+        app.history_view = Some(v);
+
+        let screen = crate::testkit::render(&app, 120, 40);
+        assert!(screen.contains("(20000)"), "{screen}");
+        assert!(screen.contains(&time(newest)), "{screen}");
+        assert!(screen.contains("(now)"), "{screen}");
+        let view = app.history_view.as_ref().unwrap();
+        assert!(view.cache.chart.borrow().is_some(), "the graph is kept");
+
+        // The end of the list: the oldest change, which lasted a second.
+        app.history_view.as_mut().unwrap().scroll = 19_999;
+        let screen = crate::testkit::render(&app, 120, 40);
+        let last = screen
+            .lines()
+            .find(|l| l.contains(&time(oldest)))
+            .unwrap_or_else(|| panic!("{screen}"));
+        assert!(last.contains("1s"), "{last}");
+        assert!(!screen.contains(&time(newest)), "{screen}");
+
+        // Drawing again is cheap; print what it costs, and what building
+        // everything every time would cost, to compare.
+        let frames = 20;
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            crate::testkit::render(&app, 120, 40);
+        }
+        let per_frame = started.elapsed() / frames;
+        let view = app.history_view.as_ref().unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            let _ = chart_points(view, None, 216);
+            let rows: Vec<_> = view
+                .rows
+                .iter()
+                .map(|s| (time(s.ts), typed(&s.value, None)))
+                .collect();
+            assert_eq!(rows.len(), 20_000);
+        }
+        let everything = started.elapsed() / frames;
+        eprintln!("per frame: {per_frame:?}; building all rows and the graph: {everything:?}");
     }
 
     #[test]

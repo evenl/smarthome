@@ -68,7 +68,11 @@ pub struct RuleInput {
 /// What a frontend knows about a rule: what it is connected to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleInfo {
+    /// Its key, with its file: `kitchen/Freezer warm` (see `qualified`).
     pub name: String,
+    /// Its name as written in its file: `Freezer warm`.
+    #[serde(default)]
+    pub short: String,
     /// The file it is defined in, e.g. `kitchen.rhai`.
     #[serde(default)]
     pub file: String,
@@ -189,7 +193,11 @@ impl CommandDecl {
 /// inputs changes (and its `when` filter agrees), and then acts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriggerInfo {
+    /// Its key, with its file: `hall/Button pressed` (see `qualified`).
     pub name: String,
+    /// Its name as written in its file.
+    #[serde(default)]
+    pub short: String,
     pub file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -1136,6 +1144,7 @@ impl FileRules {
         Ok(Trigger {
             info: TriggerInfo {
                 name: name.to_string(),
+                short: name.to_string(),
                 file: String::new(),
                 description,
                 inputs,
@@ -1331,6 +1340,7 @@ impl FileRules {
         Ok(Rule {
             info: RuleInfo {
                 name: name.to_string(),
+                short: name.to_string(),
                 file: String::new(),
                 description,
                 inputs,
@@ -1440,6 +1450,111 @@ pub struct RuleSet {
 impl std::fmt::Debug for RuleSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(&self.infos).finish()
+    }
+}
+
+impl RuleInfo {
+    /// Its name as shown where `here` (a file) is being looked at: as
+    /// written in its own file, else with its file (`yttergang_lys/Light`).
+    pub fn label(&self, here: Option<&str>) -> &str {
+        label(&self.name, &self.short, &self.file, here)
+    }
+}
+
+impl TriggerInfo {
+    /// As `RuleInfo::label`.
+    pub fn label(&self, here: Option<&str>) -> &str {
+        label(&self.name, &self.short, &self.file, here)
+    }
+}
+
+fn label<'a>(name: &'a str, short: &'a str, file: &str, here: Option<&str>) -> &'a str {
+    if !short.is_empty() && here == Some(file) {
+        short
+    } else {
+        name
+    }
+}
+
+/// A rule's or trigger's key: its file (without `.rhai`) and its name,
+/// e.g. `yttergang_lys/Light`. Names only need to be unique in a file.
+pub fn qualified(file: &str, name: &str) -> String {
+    format!("{}/{name}", file.strip_suffix(".rhai").unwrap_or(file))
+}
+
+/// The rule that `name` means in file `f` (for `rule_state` and `restart`):
+/// its own file's rule of that name, else `file/Name`, else the one rule of
+/// that name in another file. Case doesn't matter.
+///
+/// A mistake is `(file, text)`: in file `f` the text says what's wrong
+/// with the reference. When the reference only became ambiguous through a
+/// later file (by loading order: files already running come first), that
+/// later file is the one blamed, with a text of its own, so what was
+/// running keeps running.
+fn resolve_rule(files: &[Arc<FileRules>], f: usize, name: &str) -> Result<String, (usize, String)> {
+    let name = name.trim();
+    let all = || {
+        files.iter().enumerate().flat_map(|(n, file)| {
+            file.rules
+                .iter()
+                .map(move |r| (n, qualified(&file.name, &r.info.name), &r.info.name))
+        })
+    };
+    if let Some(r) = files[f]
+        .rules
+        .iter()
+        .find(|r| r.info.name.eq_ignore_ascii_case(name))
+    {
+        return Ok(qualified(&files[f].name, &r.info.name));
+    }
+    if let Some((_, key, _)) = all().find(|(_, key, _)| key.eq_ignore_ascii_case(name)) {
+        return Ok(key);
+    }
+    let found: Vec<(usize, String)> = all()
+        .filter(|(_, _, short)| short.eq_ignore_ascii_case(name))
+        .map(|(n, key, _)| (n, key))
+        .collect();
+    match found.as_slice() {
+        [(_, key)] => Ok(key.clone()),
+        [] => {
+            let trigger = files.iter().any(|file| {
+                file.triggers
+                    .iter()
+                    .any(|t| t.info.name.eq_ignore_ascii_case(name))
+            });
+            Err((
+                f,
+                if trigger {
+                    format!("\"{name}\" is a trigger, not a rule (only rules have a state)")
+                } else {
+                    format!("there is no rule \"{name}\"")
+                },
+            ))
+        }
+        several => {
+            let keys = several
+                .iter()
+                .map(|(_, k)| format!("\"{k}\""))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let last = several.iter().map(|(n, _)| *n).max().unwrap_or(f);
+            if last > f {
+                Err((
+                    last,
+                    format!(
+                        "Rule \"{name}\" would make the rule_state or restart \"{name}\" in \
+                         {} mean several rules ({keys}); rename it, or write which \
+                         there",
+                        files[f].name
+                    ),
+                ))
+            } else {
+                Err((
+                    f,
+                    format!("\"{name}\" is a rule in several files; write which: {keys}"),
+                ))
+            }
+        }
     }
 }
 
@@ -1562,8 +1677,8 @@ impl RuleSet {
     }
 
     fn try_link(files: &[Arc<FileRules>]) -> Result<Self, Vec<LinkError>> {
-        // Names shared by all files: rules, global variables and types.
-        let mut rule_names: HashMap<String, usize> = HashMap::new();
+        // Names shared by all files: global variables and types. Rules
+        // and triggers are named per file (see `resolve_rule`).
         let mut global_types: HashMap<String, (usize, Enumeration)> = HashMap::new();
         let mut global_vars: HashMap<String, usize> = HashMap::new();
         for (f, file) in files.iter().enumerate() {
@@ -1573,16 +1688,6 @@ impl RuleSet {
                     format!("{what} \"{name}\" is also defined in {}", files[other].name),
                 )])
             };
-            for name in file
-                .rules
-                .iter()
-                .map(|r| &r.info.name)
-                .chain(file.triggers.iter().map(|t| &t.info.name))
-            {
-                if let Some(&other) = rule_names.get(&name.to_lowercase()) {
-                    return clash("Rule or trigger", name, other);
-                }
-            }
             for e in file.enumerations.iter().filter(|e| e.global) {
                 if let Some((other, _)) = global_types.get(&e.enumeration.name) {
                     return clash("Global enumeration", &e.enumeration.name, *other);
@@ -1592,14 +1697,6 @@ impl RuleSet {
                 if let Some(&other) = global_vars.get(&v.name) {
                     return clash("Global variable", &v.name, other);
                 }
-            }
-            for name in file
-                .rules
-                .iter()
-                .map(|r| &r.info.name)
-                .chain(file.triggers.iter().map(|t| &t.info.name))
-            {
-                rule_names.insert(name.to_lowercase(), f);
             }
             for e in file.enumerations.iter().filter(|e| e.global) {
                 global_types.insert(e.enumeration.name.clone(), (f, e.enumeration.clone()));
@@ -1698,6 +1795,8 @@ impl RuleSet {
             };
             for (r, rule) in file.rules.iter().enumerate() {
                 let mut info = rule.info.clone();
+                info.short = info.name.clone();
+                info.name = qualified(&file.name, &info.short);
                 let missing = |name: &str| {
                     (
                         f,
@@ -1714,17 +1813,12 @@ impl RuleSet {
                             Some(id) => input.source = InputSource::Variable(id),
                             None => failed.push(missing(name)),
                         },
-                        InputSource::Rule(other)
-                            if !rule_names.contains_key(&other.to_lowercase()) =>
-                        {
-                            failed.push((
-                                f,
-                                format!(
-                                    "Rule \"{}\": there is no rule \"{other}\" for rule_state",
-                                    info.name
-                                ),
-                            ));
-                        }
+                        InputSource::Rule(other) => match resolve_rule(files, f, other) {
+                            Ok(name) => input.source = InputSource::Rule(name),
+                            Err((n, e)) if n == f => failed
+                                .push((f, format!("Rule \"{}\": {e} for rule_state", info.short))),
+                            Err(other_file) => failed.push(other_file),
+                        },
                         _ => {}
                     }
                 }
@@ -1740,14 +1834,6 @@ impl RuleSet {
                 infos.push(info);
             }
         }
-        // Only rules (not triggers) have a state or timers to use.
-        let is_rule = |name: &str| {
-            files.iter().any(|file| {
-                file.rules
-                    .iter()
-                    .any(|r| r.info.name.eq_ignore_ascii_case(name))
-            })
-        };
         let mut triggers = Vec::new();
         let mut trigger_infos = Vec::new();
         for (f, file) in files.iter().enumerate() {
@@ -1764,7 +1850,10 @@ impl RuleSet {
             };
             for (t, trigger) in file.triggers.iter().enumerate() {
                 let mut info = trigger.info.clone();
-                let name = info.name.clone();
+                info.short = info.name.clone();
+                info.name = qualified(&file.name, &info.short);
+                let name = info.short.clone();
+                let mut later = Vec::new();
                 let mut problem =
                     |text: String| failed.push((f, format!("Trigger \"{name}\": {text}")));
                 for input in &mut info.inputs {
@@ -1773,9 +1862,11 @@ impl RuleSet {
                             Some(id) => input.source = InputSource::Variable(id),
                             None => problem(format!("there is no variable \"{var}\"")),
                         },
-                        InputSource::Rule(other) if !is_rule(other) => {
-                            problem(format!("there is no rule \"{other}\" for rule_state"))
-                        }
+                        InputSource::Rule(other) => match resolve_rule(files, f, other) {
+                            Ok(name) => input.source = InputSource::Rule(name),
+                            Err((n, e)) if n == f => problem(format!("{e} for rule_state")),
+                            Err(other_file) => later.push(other_file),
+                        },
                         _ => {}
                     }
                 }
@@ -1785,11 +1876,14 @@ impl RuleSet {
                         None => problem(format!("there is no variable \"{var}\"")),
                     }
                 }
-                for other in &info.restarts {
-                    if !is_rule(other) {
-                        problem(format!("there is no rule \"{other}\" to restart"));
+                for other in &mut info.restarts {
+                    match resolve_rule(files, f, other) {
+                        Ok(name) => *other = name,
+                        Err((n, e)) if n == f => problem(format!("{e} to restart")),
+                        Err(other_file) => later.push(other_file),
                     }
                 }
+                failed.extend(later);
                 triggers.push((f, t));
                 trigger_infos.push(info);
             }
@@ -2156,7 +2250,8 @@ mod tests {
         let set = RuleSet::compile(RULES).unwrap();
         let infos = set.infos();
         assert_eq!(infos.len(), 2);
-        assert_eq!(infos[0].name, "Freezer warm");
+        assert_eq!(infos[0].name, "test/Freezer warm");
+        assert_eq!(infos[0].short, "Freezer warm");
         assert_eq!(
             infos[0].inputs[0].source,
             InputSource::Value {
@@ -2171,7 +2266,7 @@ mod tests {
         );
         assert_eq!(
             infos[1].inputs[1].source,
-            InputSource::Rule("Freezer warm".into())
+            InputSource::Rule("test/Freezer warm".into())
         );
         // Freezer warm is used by Away, so it is evaluated first.
         assert_eq!(set.order(), &[0, 1]);
@@ -2233,7 +2328,11 @@ mod tests {
             rule("A", #{ inputs: #{ b: rule_state("B") }, when: |i| i.b });
             rule("B", #{ inputs: #{ a: rule_state("A") }, when: |i| i.a });
         "#;
-        assert!(err(looped).contains("loop: A → B → A"), "{}", err(looped));
+        assert!(
+            err(looped).contains("loop: test/A → test/B → test/A"),
+            "{}",
+            err(looped)
+        );
     }
 
     #[test]
@@ -2466,6 +2565,101 @@ mod tests {
     }
 
     #[test]
+    fn rule_names_are_per_file() {
+        let light = |extra: &str| {
+            format!(
+                r#"rule("Light", #{{ inputs: #{{ a: value("D", "k") }}, when: |i| true }});
+                   trigger("Day", #{{ inputs: #{{ a: value("D", "k") }}, notify: true }});
+                   {extra}"#
+            )
+        };
+        let (set, errors) = RuleSet::compile_files(&[
+            // Its own file's Light wins.
+            (
+                "hall.rhai",
+                &light(
+                    r#"rule("Uses own", #{ inputs: #{ l: rule_state("Light") }, when: |i| i.l });
+                         trigger("Again", #{ inputs: #{ a: value("D", "k") }, restart: ["light"] });"#,
+                ),
+            ),
+            ("bath.rhai", &light("")),
+            // Only one file has "Fan": its name alone is enough.
+            (
+                "fan.rhai",
+                r#"rule("Fan", #{ inputs: #{ a: value("D", "k") }, when: |i| true });"#,
+            ),
+            (
+                "other.rhai",
+                r#"rule("Uses fan", #{ inputs: #{ f: rule_state("Fan") }, when: |i| i.f });
+                   rule("Uses bath", #{ inputs: #{ l: rule_state("Bath/light") }, when: |i| i.l });"#,
+            ),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let names: Vec<_> = set.infos().iter().map(|r| r.name.clone()).collect();
+        assert!(names.contains(&"hall/Light".to_string()), "{names:?}");
+        assert!(names.contains(&"bath/Light".to_string()), "{names:?}");
+        let input = |name: &str| {
+            let r = set.infos().iter().find(|r| r.name == name).unwrap().clone();
+            r.inputs[0].source.clone()
+        };
+        assert_eq!(
+            input("hall/Uses own"),
+            InputSource::Rule("hall/Light".into())
+        );
+        assert_eq!(input("other/Uses fan"), InputSource::Rule("fan/Fan".into()));
+        assert_eq!(
+            input("other/Uses bath"),
+            InputSource::Rule("bath/Light".into())
+        );
+        let again = set
+            .trigger_infos()
+            .into_iter()
+            .find(|t| t.short == "Again")
+            .unwrap();
+        assert_eq!(again.restarts, ["hall/Light"]);
+        assert_eq!(again.name, "hall/Again");
+        // Shown by name in its own file, else with its file.
+        let light = set
+            .infos()
+            .iter()
+            .find(|r| r.name == "bath/Light")
+            .unwrap()
+            .clone();
+        assert_eq!(light.label(Some("bath.rhai")), "Light");
+        assert_eq!(light.label(Some("hall.rhai")), "bath/Light");
+        // A name in several other files has to say which; a trigger has no state.
+        let (_, errors) = RuleSet::compile_files(&[
+            ("hall.rhai", &light_text()),
+            ("bath.rhai", &light_text()),
+            (
+                "x.rhai",
+                r#"rule("X", #{ inputs: #{ l: rule_state("Light") }, when: |i| i.l });
+                   trigger("Y", #{ inputs: #{ a: value("D", "k") }, restart: ["Day"] });"#,
+            ),
+        ]);
+        let text = &errors.iter().find(|(f, _)| f == "x.rhai").unwrap().1;
+        assert!(
+            text.contains(
+                r#""Light" is a rule in several files; write which: "hall/Light" or "bath/Light""#
+            ),
+            "{text}"
+        );
+        // Within a file, a name is still only for one.
+        let (_, errors) = RuleSet::compile_files(&[(
+            "a.rhai",
+            r#"rule("L", #{ inputs: #{ a: value("D", "k") }, when: |i| true });
+               trigger("L", #{ inputs: #{ a: value("D", "k") }, notify: true });"#,
+        )]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    fn light_text() -> String {
+        r#"rule("Light", #{ inputs: #{ a: value("D", "k") }, when: |i| true });
+           trigger("Day", #{ inputs: #{ a: value("D", "k") }, notify: true });"#
+            .to_string()
+    }
+
+    #[test]
     fn files_that_dont_fit_are_left_out() {
         let rule = |name: &str, extra: &str| {
             format!(
@@ -2474,7 +2668,7 @@ mod tests {
         };
         let (set, errors) = RuleSet::compile_files(&[
             ("a.rhai", &rule("A", "")),
-            // The same rule name: the later file is left out.
+            // The same rule name in another file is fine: names are per file.
             ("b.rhai", &rule("a", "")),
             // A file's own variable isn't seen by other files.
             (
@@ -2502,19 +2696,16 @@ mod tests {
         failed_sorted.sort();
         assert_eq!(
             failed_sorted,
-            [
-                "b.rhai", "d.rhai", "e.rhai", "g.rhai", "h.rhai", "i.rhai", "j.rhai"
-            ],
+            ["d.rhai", "e.rhai", "g.rhai", "h.rhai", "i.rhai", "j.rhai"],
             "{errors:?}"
         );
         let error = |f: &str| &errors.iter().find(|(n, _)| n == f).unwrap().1;
-        assert!(error("b.rhai").contains("also defined in a.rhai"));
         assert!(error("d.rhai").contains("no variable \"x\""));
         assert!(error("e.rhai").contains("no enumeration \"T\""));
         assert!(error("g.rhai").contains("also defined in f.rhai"));
         assert!(error("h.rhai").contains("name of a global variable"));
         assert!(error("i.rhai").contains("one of a"));
-        assert_eq!(set.file_names(), ["a.rhai", "c.rhai", "f.rhai"]);
+        assert_eq!(set.file_names(), ["a.rhai", "b.rhai", "c.rhai", "f.rhai"]);
         // Rules using each other in a loop across files are left out too.
         let (set, errors) = RuleSet::compile_files(&[
             (

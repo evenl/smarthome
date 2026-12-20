@@ -11,6 +11,7 @@ host = "192.168.1.10"
 # username = "user"        # optional login
 # password = "secret"      # optional, requires username
 # zigbee2mqtt_base = "zigbee2mqtt"  # base topic used by Zigbee2MQTT
+# detectors = ["zigbee2mqtt", "tasmota", "shelly", "plain"]  # default: all
 
 [history]
 # Value changes of My devices are stored here.

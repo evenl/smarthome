@@ -135,8 +135,18 @@ pub fn parse(text: &str) -> Result<(Saved, bool), String> {
     let order = |l: &Location| raw.locations.iter().position(|r| r.name == l.name);
     locations.sort_by_key(order);
     let mut devices = Vec::new();
-    // Devices of plain MQTT topics had IDs starting with "mqtt:".
-    let new_id = |id: &str| id.strip_prefix("mqtt:").map(|rest| format!("plain:{rest}"));
+    // Devices of plain MQTT topics had IDs starting with "mqtt:"; Shellys
+    // were plain devices before they got a protocol of their own.
+    let new_id = |id: &str| {
+        if let Some(rest) = id.strip_prefix("mqtt:") {
+            return Some(
+                shelly_name(rest)
+                    .map_or_else(|| format!("plain:{rest}"), |name| format!("shelly:{name}")),
+            );
+        }
+        let rest = id.strip_prefix("plain:")?;
+        shelly_name(rest).map(|name| format!("shelly:{name}"))
+    };
     let mut batteries = raw.batteries;
     for b in &mut batteries {
         if let Some(id) = new_id(&b.device_id) {
@@ -153,12 +163,20 @@ pub fn parse(text: &str) -> Result<(Saved, bool), String> {
             }
             (None, None) => return Err(format!("device {} has no protocol", d.id)),
         };
-        let id = match new_id(&d.id) {
+        let (id, protocol, name) = match new_id(&d.id) {
             Some(id) => {
                 upgraded = true;
-                id
+                match id.strip_prefix("shelly:") {
+                    // Its name was the topic it came from.
+                    Some(name) => (
+                        id.clone(),
+                        Protocol::Shelly,
+                        shelly_name(&d.name).unwrap_or(name).to_string(),
+                    ),
+                    None => (id, protocol, d.name),
+                }
             }
-            None => d.id,
+            None => (d.id, protocol, d.name),
         };
         let location = match d.location {
             None => None,
@@ -192,7 +210,7 @@ pub fn parse(text: &str) -> Result<(Saved, bool), String> {
         };
         devices.push(SavedDevice {
             id,
-            name: d.name,
+            name,
             protocol,
             source: d.source,
             friendly_name: d.friendly_name,
@@ -205,6 +223,16 @@ pub fn parse(text: &str) -> Result<(Saved, bool), String> {
         batteries,
     };
     Ok((saved, upgraded))
+}
+
+/// The Shelly of a plain device name: `shellies/<model>-<id>` (Gen1) or
+/// `<model>-<12 hex digits>` (Gen2 and later) gives `<model>-<id>`.
+fn shelly_name(name: &str) -> Option<&str> {
+    match name.strip_prefix("shellies/") {
+        Some(rest) if rest.contains('-') && !rest.contains('/') => Some(rest),
+        Some(_) => None,
+        None => crate::source::mqtt::detect::is_shelly_gen2(name).then_some(name),
+    }
 }
 
 /// Reads `devices.toml`. One in an older form is upgraded in place; the
@@ -414,5 +442,74 @@ mod tests {
         assert_eq!(parse(&text).unwrap(), (saved, false));
         let none = "[[device]]\nid = \"a\"\nname = \"a\"\n";
         assert!(parse(none).unwrap_err().contains("no protocol"));
+    }
+
+    #[test]
+    fn shellys_get_their_own_protocol() {
+        let old = r#"
+            [[location]]
+            id = 1
+            name = "Hall"
+
+            [[device]]
+            id = "plain:shellies/shellydimmer2-D8BFC019E304"
+            name = "shellies/shellydimmer2-D8BFC019E304"
+            protocol = "plain"
+            friendly_name = "Dimmer"
+            location = 1
+
+            [[device]]
+            id = "plain:shellydimmerg3-dcb4d9c25114"
+            name = "shellydimmerg3-dcb4d9c25114"
+            protocol = "plain"
+
+            [[device]]
+            id = "mqtt:shellies/shelly1-5BA810"
+            name = "shellies/shelly1-5BA810"
+            backend = "generic"
+
+            [[device]]
+            id = "plain:shellies/announce"
+            name = "shellies/announce"
+            protocol = "plain"
+
+            [[battery]]
+            device_id = "plain:shellies/shellyht-ABC123"
+            key = "battery"
+            profile = "Percent"
+        "#;
+        let (saved, upgraded) = parse(old).unwrap();
+        assert!(upgraded);
+        let devices: Vec<(&str, &str, Protocol)> = saved
+            .devices
+            .iter()
+            .map(|d| (d.id.as_str(), d.name.as_str(), d.protocol))
+            .collect();
+        assert_eq!(
+            devices,
+            [
+                (
+                    "shelly:shellydimmer2-D8BFC019E304",
+                    "shellydimmer2-D8BFC019E304",
+                    Protocol::Shelly
+                ),
+                (
+                    "shelly:shellydimmerg3-dcb4d9c25114",
+                    "shellydimmerg3-dcb4d9c25114",
+                    Protocol::Shelly
+                ),
+                ("shelly:shelly1-5BA810", "shelly1-5BA810", Protocol::Shelly),
+                (
+                    "plain:shellies/announce",
+                    "shellies/announce",
+                    Protocol::Plain
+                ),
+            ]
+        );
+        assert_eq!(saved.devices[0].friendly_name.as_deref(), Some("Dimmer"));
+        assert_eq!(saved.devices[0].location, Some(1));
+        assert_eq!(saved.batteries[0].device_id, "shelly:shellyht-ABC123");
+        let text = toml::to_string_pretty(&saved).unwrap();
+        assert_eq!(parse(&text).unwrap(), (saved, false));
     }
 }

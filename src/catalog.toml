@@ -29,6 +29,7 @@ value = [
   { key = "power_outage_count", type = "number", description = "Number of power outages (since last pairing)" },
   { key = "action", type = "enum", values = ["single", "double", "triple", "quadruple", "hold", "release"], description = "Triggered action (e.g. a button click)" },
   { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+  { key = "click", type = "text" },
 ]
 
 [[device]]
@@ -59,6 +60,7 @@ value = [
   { key = "illuminance", type = "number", unit = "lx", description = "Measured illuminance in lux" },
   { key = "power_outage_count", type = "number", description = "Number of power outages" },
   { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+  { key = "illuminance_lux", type = "number" },
 ]
 
 # ----- Philips (Zigbee2MQTT) -----
@@ -155,6 +157,7 @@ value = [
   { key = "power_on_behavior", type = "enum", values = ["off", "on", "toggle", "previous"], access = "readwrite" },
   { key = "identify", type = "enum", values = ["identify"], access = "write", description = "Initiate device identification" },
   { key = "linkquality", history = false, type = "number", unit = "lqi", min = 0, max = 255, description = "Link quality (signal strength)" },
+  { key = "color_mode", type = "text" },
 ]
 
 # ----- Other Zigbee devices (not on this network yet) -----
@@ -206,6 +209,41 @@ value = [
   { key = "event", type = "text", description = "Last input event (S = short, L = long press)" },
   { key = "event_cnt", type = "number", min = 0, description = "Input event counter" },
   { key = "online", type = "bool" },
+  { key = "mac", type = "text", history = false },
+  { key = "actions_stats.skipped", type = "number" },
+  { key = "cfg_changed_cnt", type = "number", history = false },
+  { key = "cloud.connected", type = "bool", history = false },
+  { key = "cloud.enabled", type = "bool", history = false },
+  { key = "fs_free", type = "number", unit = "B" },
+  { key = "fs_size", type = "number", unit = "B" },
+  { key = "has_update", type = "bool", history = false },
+  { key = "inputs[0].event", type = "text", history = false },
+  { key = "inputs[0].event_cnt", type = "number", history = false },
+  { key = "inputs[0].input", type = "number", history = false },
+  { key = "meters[0].is_valid", type = "bool", history = false },
+  { key = "meters[0].power", type = "number", unit = "W", history = false },
+  { key = "mqtt.connected", type = "bool", history = false },
+  { key = "ram_free", type = "number", unit = "B" },
+  { key = "ram_total", type = "number", unit = "B" },
+  { key = "relays[0].has_timer", type = "bool", history = false },
+  { key = "relays[0].ison", type = "bool", history = false },
+  { key = "relays[0].source", type = "text", history = false },
+  { key = "relays[0].timer_duration", type = "number", unit = "s", history = false },
+  { key = "relays[0].timer_remaining", type = "number", unit = "s", history = false },
+  { key = "relays[0].timer_started", type = "number", history = false },
+  { key = "serial", type = "number", history = false },
+  { key = "time", type = "text", history = false },
+  { key = "unixtime", type = "number", history = false },
+  { key = "update.beta_version", type = "text", history = false },
+  { key = "update.has_update", type = "bool", history = false },
+  { key = "update.new_version", type = "text", history = false },
+  { key = "update.old_version", type = "text", history = false },
+  { key = "update.status", type = "text", history = false },
+  { key = "uptime", type = "number", unit = "s", history = false },
+  { key = "wifi_sta.connected", type = "bool", history = false },
+  { key = "wifi_sta.ip", type = "text", history = false },
+  { key = "wifi_sta.rssi", type = "number", unit = "dBm" },
+  { key = "wifi_sta.ssid", type = "text", history = false },
 ]
 
 [[device]]
@@ -274,11 +312,70 @@ value = [
   { key = "timer_duration", type = "number", unit = "s", min = 0 },
   { key = "timer_remaining", type = "number", unit = "s", min = 0 },
   { key = "temperature", type = "number", unit = "°C", description = "Internal temperature" },
-  { key = "temperature_f", type = "number", unit = "°F", description = "Internal temperature" },
+  { key = "temperature_f", type = "number", unit = "°F", description = "Internal temperature", history = false },
   { key = "overtemperature", type = "bool" },
   { key = "overpower", type = "bool" },
   { key = "loaderror", type = "bool" },
   { key = "online", type = "bool" },
+  { key = "actions_stats.skipped", type = "number", history = false },
+  { key = "calib_progress", type = "number", history = false },
+  { key = "calib_running", type = "number", history = false },
+  { key = "calib_status", type = "number", history = false },
+  { key = "calibrated", type = "bool", history = false },
+  { key = "cfg_changed_cnt", type = "number", history = false },
+  { key = "cloud.connected", type = "bool", history = false },
+  { key = "cloud.enabled", type = "bool", history = false },
+  { key = "debug", type = "number", history = false },
+  { key = "event", type = "text", history = false },
+  { key = "event_cnt", type = "number", history = false },
+  { key = "forced_neutral", type = "bool", history = false },
+  { key = "fs_free", type = "number", unit = "B", history = false },
+  { key = "fs_size", type = "number", unit = "B", history = false },
+  { key = "has_update", type = "bool", history = false },
+  { key = "inputs[0].event", type = "text", history = false },
+  { key = "inputs[0].event_cnt", type = "number", history = false },
+  { key = "inputs[0].input", type = "number", history = false },
+  { key = "inputs[1].event", type = "text", history = false },
+  { key = "inputs[1].event_cnt", type = "number", history = false },
+  { key = "inputs[1].input", type = "number", history = false },
+  { key = "lights[0].brightness", type = "number", unit = "%", history = false },
+  { key = "lights[0].has_timer", type = "bool", history = false },
+  { key = "lights[0].ison", type = "bool", history = false },
+  { key = "lights[0].mode", type = "text", history = false },
+  { key = "lights[0].source", type = "text", history = false },
+  { key = "lights[0].timer_duration", type = "number", unit = "s", history = false },
+  { key = "lights[0].timer_remaining", type = "number", unit = "s", history = false },
+  { key = "lights[0].timer_started", type = "number", history = false },
+  { key = "lights[0].transition", type = "number", unit = "ms", history = false },
+  { key = "mac", type = "text", history = false },
+  { key = "meters[0].counters[0]", type = "number", history = false },
+  { key = "meters[0].counters[1]", type = "number", history = false },
+  { key = "meters[0].counters[2]", type = "number", history = false },
+  { key = "meters[0].is_valid", type = "bool", history = false },
+  { key = "meters[0].overpower", type = "number", history = false },
+  { key = "meters[0].power", type = "number", unit = "W", history = false },
+  { key = "meters[0].timestamp", type = "number", history = false },
+  { key = "meters[0].total", type = "number", unit = "Wmin", history = false },
+  { key = "mqtt.connected", type = "bool", history = false },
+  { key = "ram_free", type = "number", unit = "B", history = false },
+  { key = "ram_total", type = "number", unit = "B", history = false },
+  { key = "serial", type = "number", history = false },
+  { key = "time", type = "text", history = false },
+  { key = "tmp.is_valid", type = "bool", history = false },
+  { key = "tmp.tC", type = "number", unit = "°C", history = false },
+  { key = "tmp.tF", type = "number", unit = "°F", history = false },
+  { key = "unixtime", type = "number", history = false },
+  { key = "update.beta_version", type = "text", history = false },
+  { key = "update.has_update", type = "bool", history = false },
+  { key = "update.new_version", type = "text", history = false },
+  { key = "update.old_version", type = "text", history = false },
+  { key = "update.status", type = "text", history = false },
+  { key = "uptime", type = "number", unit = "s", history = false },
+  { key = "wifi_sta.connected", type = "bool", history = false },
+  { key = "wifi_sta.ip", type = "text", history = false },
+  { key = "wifi_sta.rssi", type = "number", unit = "dBm", history = false },
+  { key = "wifi_sta.ssid", type = "text", history = false },
+  { key = "wire_mode", type = "number", history = false },
 ]
 
 [[device]]
@@ -335,6 +432,48 @@ vendor = "Shelly"
 model = "shellymotionsensor"
 kind = "motion"
 name = "Shelly Motion"
+
+# ----- Shelly Gen2 and later (model from <model>-<id>, the default topic prefix) -----
+# Values are <component>.<field>, from status/<component> and events/rpc.
+# Commands go as JSON-RPC to <prefix>/rpc. Energy counters are in watt-hours.
+
+[[device]]
+vendor = "Shelly"
+model = "shellydimmerg3"
+kind = "dimmer"
+name = "Shelly Dimmer Gen3"
+value = [
+  { key = "light:0.output", type = "bool", description = "Light state" },
+  { key = "light:0.brightness", type = "number", unit = "%", min = 0, max = 100 },
+  { key = "light:0.source", type = "text", description = "What caused the last change" },
+  { key = "light:0.apower", type = "number", unit = "W", min = 0, description = "Active power" },
+  { key = "light:0.voltage", type = "number", unit = "V", min = 0, history = false },
+  { key = "light:0.current", type = "number", unit = "A", min = 0, history = false },
+  { key = "light:0.aenergy.total", type = "number", unit = "Wh", min = 0, description = "Energy used" },
+  { key = "light:0.temperature.tC", type = "number", unit = "°C", description = "Internal temperature" },
+  { key = "light:0.temperature.tF", type = "number", unit = "°F", history = false },
+  { key = "light:0.aenergy.by_minute[0]", type = "number", history = false },
+  { key = "light:0.aenergy.by_minute[1]", type = "number", history = false },
+  { key = "light:0.aenergy.by_minute[2]", type = "number", history = false },
+  { key = "light:0.aenergy.minute_ts", type = "number", history = false },
+  { key = "light:0.transition.duration", type = "number", unit = "s", min = 0 },
+  { key = "light:0.transition.started_at", type = "number", description = "Unix time the transition started", history = false },
+  { key = "light:0.transition.target.output", type = "bool", description = "Light state the transition ends with" },
+  { key = "light:0.transition.target.brightness", type = "number", unit = "%", min = 0, max = 100, description = "Brightness the transition ends with" },
+  { key = "input:0.state", type = "bool", description = "Switch input 1" },
+  { key = "input:1.state", type = "bool", description = "Switch input 2" },
+  { key = "input:0.event", type = "text", description = "Last button event (single_push, double_push, long_push, btn_down, btn_up)" },
+  { key = "input:1.event", type = "text", description = "Last button event (single_push, double_push, long_push, btn_down, btn_up)" },
+  { key = "wifi.rssi", type = "number", unit = "dBm", description = "WiFi signal" },
+  { key = "wifi.sta_ip", type = "text" },
+  { key = "sys.uptime", type = "number", unit = "s", min = 0, history = false },
+  { key = "sys.unixtime", type = "number", history = false },
+  { key = "sys.time", type = "text", history = false },
+  { key = "sys.ram_free", type = "number", unit = "B", history = false },
+  { key = "sys.fs_free", type = "number", unit = "B", history = false },
+  { key = "sys.last_sync_ts", type = "number", description = "Unix time of the last clock sync", history = false },
+  { key = "online", type = "bool" },
+]
 
 # ----- Tasmota (model is the Tasmota module name) -----
 

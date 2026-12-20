@@ -43,6 +43,24 @@ pub fn parse(payload: &[u8], key: &str) -> Vec<(String, Value)> {
     }
 }
 
+/// Like [`parse`], but the keys of a JSON object are put under `prefix`
+/// (`light:0` + `{"output":true}` → `light:0.output`).
+pub fn parse_under(payload: &[u8], prefix: &str) -> Vec<(String, Value)> {
+    match serde_json::from_slice::<serde_json::Value>(payload) {
+        Ok(json @ serde_json::Value::Object(_)) if payload.len() <= MAX_PAYLOAD => {
+            flattened(prefix, &json)
+        }
+        _ => parse(payload, prefix),
+    }
+}
+
+/// A JSON value as key/value pairs, its keys under `prefix`.
+pub fn flattened(prefix: &str, json: &serde_json::Value) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    flatten(prefix, json, &mut out);
+    out
+}
+
 fn flatten(prefix: &str, json: &serde_json::Value, out: &mut Vec<(String, Value)>) {
     match json {
         serde_json::Value::Object(map) => {
@@ -126,6 +144,21 @@ mod tests {
         assert_eq!(
             kv("[1,2]", "list")[1],
             ("list[1]".into(), Value::Number(2.0))
+        );
+    }
+
+    #[test]
+    fn values_under_a_prefix() {
+        assert_eq!(
+            parse_under(br#"{"output":true,"temperature":{"tC":41.5}}"#, "light:0"),
+            vec![
+                ("light:0.output".into(), Value::Bool(true)),
+                ("light:0.temperature.tC".into(), Value::Number(41.5)),
+            ]
+        );
+        assert_eq!(
+            parse_under(b"7", "x"),
+            vec![("x".into(), Value::Number(7.0))]
         );
     }
 
