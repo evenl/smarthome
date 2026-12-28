@@ -27,6 +27,12 @@ const state = {
   triggerStates: [],
   variables: new Map(), // variable ID -> value
   controls: {}, // device ID -> the values that can be set
+  monitors: [],
+  monitorStates: [],
+  batteryProfiles: { profiles: [], file: null, error: null },
+  monitorsEnabled: false,
+  // The monitor form, when open (see renderMonitorForm).
+  monitorForm: null,
   // When this page saw each trigger fire (so it can stand out a moment).
   triggerSeen: new Map(), // name -> { count, at }
   // What the browser remembers (like the TUI's tui_state.toml).
@@ -44,7 +50,10 @@ const state = {
 };
 
 function loadUi() {
-  const defaults = { levels: null, hiddenSources: [], sort: { column: "Name", ascending: true } };
+  const defaults = {
+    levels: null, hiddenSources: [], sort: { column: "Name", ascending: true },
+    monitorSort: { column: "Level", ascending: true },
+  };
   try {
     return { ...defaults, ...JSON.parse(localStorage.getItem("smarthome-ui") || "{}") };
   } catch {
@@ -150,6 +159,10 @@ function applySnapshot(s) {
   setTriggerStates(s.trigger_states, false);
   state.variables = new Map(s.variables);
   state.controls = s.controls || {};
+  state.monitors = s.monitors || [];
+  state.monitorStates = s.monitor_states || [];
+  state.batteryProfiles = s.battery_profiles || { profiles: [], file: null, error: null };
+  state.monitorsEnabled = !!s.monitors_enabled;
   state.synced = true;
 }
 
@@ -180,6 +193,9 @@ function applyEvent(event) {
     case "TriggerStates": setTriggerStates(data, true); break;
     case "Variables": state.variables = new Map(data); break;
     case "Controls": state.controls = data; break;
+    case "Monitors": state.monitors = data; break;
+    case "MonitorStates": state.monitorStates = data; break;
+    case "BatteryProfiles": state.batteryProfiles = data; break;
     case "Locations": state.locations = data; break;
     case "Notifications": state.notifications = data; break;
     case "MessageCount": state.messageCount = data; break;
@@ -1649,6 +1665,548 @@ function renderAutomations() {
   return [...renderProblems(), h("div.automations", renderRuleList(sel), renderVariables(sel), details)];
 }
 
+// ---- Monitors ----------------------------------------------------------------
+
+const MONITOR_COLUMNS = ["Device", "Location", "Value", "Level", "Notify", "Profile"];
+const BATTERY_MARGIN = 5;
+
+const monitorState = (m) =>
+  state.monitorStates.find((s) => s.device_id === m.device_id && s.key === m.key);
+
+/** The name shown for a device of My devices. */
+function deviceName(id) {
+  const d = state.devices.find((x) => x.id === id);
+  return d ? displayName(d) : id;
+}
+
+function deviceLocation(id) {
+  const d = state.devices.find((x) => x.id === id);
+  return d ? locationName(d.location) : null;
+}
+
+/** The model's description of a device's value, if any. */
+function specOf(id, key) {
+  return specs(state.nodes.get(id)).find((s) => s.key === key) || null;
+}
+
+function findProfile(name) {
+  const wanted = (name || "").trim().toLowerCase();
+  return state.batteryProfiles.profiles.find((p) => p.name.toLowerCase() === wanted) || null;
+}
+
+/** "2.5 – 3", "2500 – 3000 curve" or "script" (battery.rs `summary`). */
+function profileSummary(p) {
+  const range = p.empty !== null && p.empty !== undefined && p.full !== null && p.full !== undefined
+    ? `${valueText(p.empty)} – ${valueText(p.full)}` : null;
+  if (!range) return "script";
+  return p.scripted ? `${range} curve` : range;
+}
+
+/** Low, middle or high, as a colour class (battery.rs `Level::of`). */
+function percentClass(p) {
+  return p < 100 / 3 ? "bad" : p < 200 / 3 ? "warn" : "ok";
+}
+
+/** The colour class of a notification level. */
+function noticeClass(level) {
+  return level === "error" ? "bad strong" : level === "warn" ? "warn" : "cyan";
+}
+
+/** Monitors in display order, lowest level first at the start (as the
+ * TUI's `monitor_order`); without a level (or threshold) last. */
+function monitorOrder() {
+  const { column, ascending } = state.ui.monitorSort;
+  const level = (m) => monitorState(m)?.percent ?? null;
+  const threshold = (m) => (typeof m.threshold === "number" ? m.threshold : null);
+  const name = (m) => deviceName(m.device_id).toLowerCase();
+  const text = (m) => ({
+    Location: (deviceLocation(m.device_id) || "").toLowerCase(),
+    Value: m.key.toLowerCase(),
+    Profile: (m.profile || "").toLowerCase(),
+  }[column] ?? name(m));
+  const numbers = (x, y) => {
+    if (x !== null && y !== null) return ascending ? x - y : y - x;
+    if (x !== null) return -1;
+    if (y !== null) return 1;
+    return 0;
+  };
+  return state.monitors.map((m, i) => [m, i]).sort(([a, i], [b, j]) => {
+    let c;
+    if (column === "Level") c = numbers(level(a), level(b));
+    else if (column === "Notify") c = numbers(threshold(a), threshold(b));
+    else c = ascending ? text(a).localeCompare(text(b)) : text(b).localeCompare(text(a));
+    return c || name(a).localeCompare(name(b)) || i - j;
+  }).map(([m]) => m);
+}
+
+/** A bar filled up to `percent`, red at the low end, yellow in the middle
+ * and green at the high end. */
+function levelBar(percent) {
+  const filled = percent > 0 ? Math.max(percent, 3) : 0;
+  return h("span.bar", { title: `${Math.round(percent)} %` },
+    h("span.rest", { style: `width: ${100 - Math.min(filled, 100)}%` }));
+}
+
+/** When the monitor notifies, e.g. `< 20 %` or `is open`. */
+function notifyText(m) {
+  if (m.threshold === null || m.threshold === undefined) return null;
+  const spec = specOf(m.device_id, m.key);
+  const t = m.threshold;
+  const shown = m.type === "battery" ? `${valueText(t)} %`
+    : typeof t === "boolean" ? (spec ? boolLabel(spec, t) : t ? "on" : "off")
+    : spec ? displayValue(spec, t) : valueText(t);
+  const sign = { below: "<", above: ">", is: "is" }[m.when || "below"];
+  return `${sign} ${shown}`;
+}
+
+function valueLabel(m) {
+  return m.key ? m.key : "(any)";
+}
+
+/** The Level column of a generic monitor: its state (ui/monitors.rs). */
+function genericStatus(m, s) {
+  const silent = s?.silent;
+  if (!m.key && !silent) {
+    return s?.reported ? h("span.ok", "ok") : h("span.dim", "waiting for a report");
+  }
+  if (s?.triggered) return h("span", { class: noticeClass(m.level || "warn") }, `● notifying (${m.level || "warn"})`);
+  if (silent) {
+    return h("span", { class: noticeClass(m.silent_level || "warn") },
+      `● silent ${s.reported ? age(s.reported) : "(never reported)"}`);
+  }
+  if (!s?.shown) return h("span.dim", "no value yet");
+  if (m.threshold === null || m.threshold === undefined) return h("span.dim", "not notifying");
+  return h("span.ok", "ok");
+}
+
+function monitorRow(m) {
+  const s = monitorState(m);
+  const generic = m.type === "generic";
+  let levelCell, now, profileCell;
+  if (generic) {
+    levelCell = genericStatus(m, s);
+    now = m.key ? (s?.shown ?? "–") : "";
+    profileCell = m.text ? m.text : h("span.dim", "generic");
+  } else {
+    const profile = findProfile(m.profile);
+    if (s?.error) profileCell = h("span.bad", s.error);
+    else if (profile) profileCell = [profile.name, h("span.dim", `  ${profileSummary(profile)}`)];
+    else if (!m.profile) profileCell = h("span.bad", "choose a profile");
+    else profileCell = h("span.bad", `no profile "${m.profile}"`);
+    if (s?.percent !== null && s?.percent !== undefined && s.value !== null && s.value !== undefined) {
+      levelCell = h("span.level", levelBar(s.percent),
+        h("span.percent", { class: percentClass(s.percent) }, `${Math.round(s.percent)} %`));
+      now = valueText(s.value);
+    } else {
+      levelCell = s?.error ? h("span.bad", "profile script failed")
+        : h("span.dim", profile ? "no value yet" : "no profile");
+      now = s?.value !== null && s?.value !== undefined ? valueText(s.value) : "–";
+    }
+  }
+  const reported = s?.reported ? `${age(s.reported)} ago` : null;
+  const notify = notifyText(m);
+  const editing = state.monitorForm?.replace;
+  const selected = editing && editing[0] === m.device_id && editing[1] === m.key;
+  return h("tr.row", {
+    class: selected ? "selected" : null,
+    onclick: () => { state.monitorForm = formFor(m); render(); },
+  },
+  h("td", deviceName(m.device_id)),
+  h("td.cyan", deviceLocation(m.device_id) ?? ""),
+  h("td", valueLabel(m)),
+  h("td", levelCell),
+  h("td.now", now),
+  h("td", { class: s?.silent ? noticeClass(m.silent_level || "warn") : reported ? null : "dim" }, reported ?? "not yet"),
+  h("td", { class: notify === null ? "dim" : s?.triggered ? noticeClass(m.level || "warn") : "dim" }, notify ?? "–"),
+  h("td", profileCell));
+}
+
+function renderMonitorTable() {
+  const add = h("button", { onclick: () => openMonitorForm(null) }, "Add monitor");
+  const panel = h("section.panel",
+    h("h2", `Monitors (${state.monitors.length})`, h("span.spacer"), add));
+  if (!state.monitors.length) {
+    panel.append(h("div.empty", "Nothing monitored yet. Add a monitor to watch a value of one of My devices: "
+      + "a battery, or any value passing a threshold."));
+    return panel;
+  }
+  const { column, ascending } = state.ui.monitorSort;
+  const header = [
+    ["Device", "Device"], ["Location", "Location"], ["Value", "Value"], ["Level", "Level"],
+    ["Now", null], ["Reported", null], ["Notify", "Notify"], ["Profile / text", "Profile"],
+  ].map(([label, key]) => (key === null ? h("th", label) : h("th.sort", {
+    class: key === column ? "sorted" : null,
+    onclick: () => {
+      state.ui.monitorSort = key === column ? { column, ascending: !ascending } : { column: key, ascending: true };
+      saveUi();
+      render();
+    },
+  }, key === column ? `${label} ${ascending ? "▲" : "▼"}` : label)));
+  panel.append(h("table.monitors",
+    h("thead", h("tr", header)),
+    h("tbody", monitorOrder().map(monitorRow))));
+  return panel;
+}
+
+function renderMonitors() {
+  if (!state.monitorsEnabled) {
+    return [h("section.panel", h("div.empty",
+      "Monitors are off. To turn them on, add this to smarthome.toml and restart the daemon:",
+      h("pre", "[monitors]\nenabled = true")))];
+  }
+  const banners = [];
+  const p = state.batteryProfiles;
+  if (p.error) {
+    banners.push(h("div.banner.error", `${p.file || "battery_profiles.rhai"}: ${p.error} (its last good version is used)`));
+  }
+  const form = state.monitorForm ? [renderMonitorForm(state.monitorForm)] : [];
+  return [...banners, renderMonitorTable(), ...form];
+}
+
+// ---- The monitor form (as the TUI's) -----------------------------------------
+
+/** My devices by name, then location. */
+function formDevices() {
+  return [...state.devices].sort((a, b) =>
+    displayName(a).toLowerCase().localeCompare(displayName(b).toLowerCase())
+    || (locationName(a.location) || "").toLowerCase().localeCompare((locationName(b.location) || "").toLowerCase()))
+    .map((d) => d.id);
+}
+
+/** A device's value as a number, typed by its model (battery.rs `value_of`). */
+function numberOf(node, key) {
+  const raw = node.properties[key]?.value;
+  if (raw === undefined) return null;
+  const spec = specs(node).find((s) => s.key === key);
+  const v = spec ? interpret(spec, raw).value : raw;
+  if (typeof v === "number") return v;
+  if (typeof v === "string" && v.trim() !== "" && !Number.isNaN(Number(v.trim()))) return Number(v.trim());
+  return null;
+}
+
+/** The value a generic monitor watches, typed by the model (monitor.rs `reading`). */
+function readingOf(id, key) {
+  const node = state.nodes.get(id);
+  const raw = node?.properties[key]?.value;
+  if (raw === undefined || raw === null) return null;
+  const spec = specOf(id, key);
+  if (!spec) return raw;
+  const r = interpret(spec, raw);
+  return r.error || r.value === null ? null : r.value;
+}
+
+const isBatteryKey = (key) => /batt|volt/i.test(key);
+
+/** Number values, voltage first, then battery ones (battery.rs `candidate_keys`). */
+function candidateKeys(node) {
+  const keys = specs(node).filter((s) => s.type === "number" && s.access !== "write").map((s) => s.key);
+  for (const key of Object.keys(node.properties)) {
+    if (!keys.includes(key) && numberOf(node, key) !== null) keys.push(key);
+  }
+  const rank = (k) => (/volt/i.test(k) ? 0 : /batt/i.test(k) ? 1 : 2);
+  return keys.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** The keys a device offers for a monitor of `kind`; "" is none (silence only). */
+function keysOf(kind, id) {
+  const node = state.nodes.get(id);
+  if (!node) return [];
+  if (kind === "battery") return candidateKeys(node);
+  const keys = specs(node).filter((s) => s.access !== "write").map((s) => s.key);
+  for (const key of Object.keys(node.properties)) if (!keys.includes(key)) keys.push(key);
+  keys.push("");
+  return keys;
+}
+
+const formSpec = (f) => specOf(f.device, f.key.trim());
+const formReading = (f) => readingOf(f.device, f.key.trim());
+
+function isNumeric(spec, current) {
+  return spec ? spec.type === "number" : typeof current === "number";
+}
+
+/** below/above/is for numbers, is for the rest. */
+function formConditions(f) {
+  if (f.kind === "battery") return ["below"];
+  return isNumeric(formSpec(f), formReading(f)) ? ["below", "above", "is"] : ["is"];
+}
+
+/** What "is" can be chosen from (on/off, enum). */
+function formOptions(f) {
+  const spec = formSpec(f);
+  if (spec?.type === "bool") return [true, false];
+  if (spec?.type === "enum") return spec.values || [];
+  if (!spec && typeof formReading(f) === "boolean") return [true, false];
+  return [];
+}
+
+function formValueLabel(f, v) {
+  if (typeof v === "boolean") {
+    const spec = formSpec(f);
+    return spec ? boolLabel(spec, v) : v ? "on" : "off";
+  }
+  return valueText(v);
+}
+
+function fitCondition(f) {
+  const conditions = formConditions(f);
+  const unset = f.when === "is" && f.threshold.trim() === "";
+  if (!conditions.includes(f.when) || (unset && conditions[0] !== "is")) {
+    f.when = conditions[0];
+    f.threshold = "";
+  }
+}
+
+/** The profile other monitors of the same model and value use, else the
+ * one with the model's range, else one for its unit (battery.rs). */
+function suggestProfile(f) {
+  const profiles = state.batteryProfiles.profiles;
+  const model = (id) => {
+    const m = state.nodes.get(id)?.recognition?.model;
+    return m ? `${m.vendor}\u0000${m.model}` : null;
+  };
+  const here = model(f.device);
+  const used = here === null ? null : state.monitors.find((b) =>
+    b.device_id !== f.device && b.key === f.key && findProfile(b.profile) && model(b.device_id) === here)?.profile;
+  const spec = formSpec(f);
+  const byRange = spec && spec.min !== null && spec.min !== undefined && spec.max !== null && spec.max !== undefined
+    ? profiles.find((p) => p.empty === spec.min && p.full === spec.max) : null;
+  const byUnit = spec?.unit ? profiles.find((p) => p.unit === spec.unit) : null;
+  const p = (used && findProfile(used)) || byRange || byUnit || findProfile(f.profile) || profiles[0];
+  if (p) f.profile = p.name;
+}
+
+function pickKey(f, index) {
+  f.key = keysOf(f.kind, f.device)[index] ?? "";
+  if (f.kind === "battery") suggestProfile(f);
+  else fitCondition(f);
+}
+
+/** For its kind: a battery monitor starts at the first device with a
+ * battery value that isn't monitored yet. */
+function startKind(f) {
+  if (f.kind === "battery") {
+    const fits = (id) => {
+      const node = state.nodes.get(id);
+      return node && candidateKeys(node).some(isBatteryKey)
+        && !state.monitors.some((m) => m.device_id === id && m.type === "battery");
+    };
+    const first = f.devices.find(fits);
+    if (first && !f.replace) f.device = first;
+    f.when = "below";
+    if (Number.isNaN(Number(f.threshold.trim())) || f.threshold.trim() === "") f.threshold = "";
+  }
+  pickKey(f, 0);
+}
+
+function openMonitorForm(m) {
+  const devices = formDevices();
+  if (!devices.length) return toast("Add devices to My devices first", true);
+  state.monitorForm = m ? formFor(m) : (() => {
+    const f = {
+      replace: null, devices, device: devices[0], kind: "battery", key: "", profile: "",
+      when: "below", threshold: "", level: "warn", margin: "", text: "", silent: "", silentLevel: "warn",
+    };
+    startKind(f);
+    return f;
+  })();
+  render();
+}
+
+function formFor(m) {
+  const f = {
+    replace: [m.device_id, m.key], devices: formDevices(), device: m.device_id, kind: m.type || "battery",
+    key: m.key, profile: m.profile || "", when: m.when || "below", threshold: "",
+    level: m.level || "warn", margin: m.margin === null || m.margin === undefined ? "" : valueText(m.margin),
+    text: m.text || "", silent: m.silent_after || "", silentLevel: m.silent_level || "warn",
+  };
+  if (m.threshold !== null && m.threshold !== undefined) f.threshold = formValueLabel(f, m.threshold);
+  if (f.kind === "battery" && !findProfile(f.profile)) suggestProfile(f);
+  return f;
+}
+
+/** The typed threshold: {value} (null for off) or {error}. */
+function formThreshold(f) {
+  const text = f.threshold.trim();
+  if (!text) return { value: null };
+  const n = Number(text.replace(",", "."));
+  if (f.kind === "battery") {
+    return Number.isNaN(n) ? { error: "Notify below must be a level from 1 to 99 %" } : { value: n };
+  }
+  if (f.when !== "is") return Number.isNaN(n) ? { error: `Notify ${f.when} needs a number` } : { value: n };
+  const options = formOptions(f);
+  const found = options.find((v) =>
+    formValueLabel(f, v).toLowerCase() === text.toLowerCase() || valueText(v).toLowerCase() === text.toLowerCase());
+  if (found !== undefined) return { value: found };
+  if (options.length) return { error: `Choose one of: ${options.map((v) => formValueLabel(f, v)).join(", ")}` };
+  return { value: !Number.isNaN(n) && isNumeric(formSpec(f), formReading(f)) ? n : text };
+}
+
+/** Checks a time like 30m, 24h, 2d or 1d12h (monitor.rs `Period::parse`). */
+function periodError(text) {
+  const t = text.replace(/\s+/g, "");
+  return /^(\d+[mhdw])+$/i.test(t) && /[1-9]/.test(t) ? null
+    : `"${text.trim()}" isn't a time like 30m, 24h, 2d or 1d12h`;
+}
+
+/** The next threshold for − and + (as ↑↓ in the TUI). */
+function stepThreshold(f, up) {
+  const now = Number(f.threshold.trim().replace(",", "."));
+  const has = f.threshold.trim() !== "" && !Number.isNaN(now);
+  if (f.kind === "battery") {
+    let next = !has ? (up ? 20 : null) : up ? (Math.floor(now / 5) + 1) * 5 : (Math.ceil(now / 5) - 1) * 5;
+    if (next !== null) next = Math.min(Math.max(next, 0), 95);
+    f.threshold = next && next > 0 ? valueText(next) : "";
+    return;
+  }
+  let next;
+  if (has) next = up ? Math.floor(now) + 1 : Math.ceil(now) - 1;
+  else {
+    const r = formReading(f);
+    next = typeof r === "number" ? Math.round(r) : 0;
+  }
+  f.threshold = valueText(next);
+}
+
+function saveMonitorForm(f) {
+  const fail = (e) => { f.error = e; toast(e, true); render(); };
+  const threshold = formThreshold(f);
+  if (threshold.error) return fail(threshold.error);
+  let margin = null;
+  if (f.margin.trim()) {
+    margin = Number(f.margin.trim().replace(",", "."));
+    if (Number.isNaN(margin)) return fail("The margin must be a number");
+  }
+  if (f.silent.trim()) {
+    const e = periodError(f.silent);
+    if (e) return fail(e);
+  }
+  const monitor = {
+    type: f.kind,
+    device_id: f.device,
+    key: f.key.trim(),
+    profile: f.kind === "battery" ? f.profile : "",
+    when: f.when,
+    level: f.level,
+    silent_level: f.silentLevel,
+  };
+  if (threshold.value !== null) monitor.threshold = threshold.value;
+  if (f.text.trim()) monitor.text = f.text.trim();
+  if (margin !== null) monitor.margin = margin;
+  if (f.silent.trim()) monitor.silent_after = f.silent.replace(/\s+/g, "");
+  f.error = null;
+  change({ SetMonitor: { monitor, replace: f.replace } }, () => { state.monitorForm = null; });
+}
+
+function renderMonitorForm(f) {
+  const set = (field, value, then) => { f[field] = value; f.error = null; if (then) then(f); document.activeElement?.blur(); render(); };
+  const select = (options, current, onchange, attrs = {}) => {
+    const el = h("select", { ...attrs, onchange: () => onchange(el.value) },
+      options.map(([value, label]) => h("option", { value, selected: value === current }, label)));
+    return el;
+  };
+  const text = (field, attrs = {}) => {
+    const el = h("input", {
+      type: "text", value: f[field], ...attrs,
+      oninput: () => { f[field] = el.value; },
+      onkeydown: (e) => {
+        if (e.key === "Enter") { f[field] = el.value; saveMonitorForm(f); }
+        if (e.key === "Escape") { state.monitorForm = null; document.activeElement?.blur(); render(); }
+      },
+    });
+    return el;
+  };
+  const rows = [];
+  const row = (label, ...content) => rows.push(h("span.label", label), h("span.row", ...content));
+
+  row("Type", select([["battery", "battery"], ["generic", "generic"]], f.kind,
+    (v) => set("kind", v, startKind)));
+
+  const deviceOptions = f.devices.map((id) => {
+    const loc = deviceLocation(id);
+    return [id, loc ? `${deviceName(id)} · ${loc}` : deviceName(id)];
+  });
+  if (!f.devices.includes(f.device)) deviceOptions.unshift([f.device, deviceName(f.device)]);
+  row("Device", select(deviceOptions, f.device, (v) => set("device", v, (x) => pickKey(x, 0))));
+
+  const keys = keysOf(f.kind, f.device);
+  if (keys.length) {
+    const node = state.nodes.get(f.device);
+    const options = keys.map((k) => {
+      if (k === "") return ["", "(any) – only watch for silence"];
+      const raw = node?.properties[k]?.value;
+      const spec = specOf(f.device, k);
+      const now = raw === undefined ? "" : `  (${spec ? displayValue(spec, interpret(spec, raw).value ?? raw) : valueText(raw)})`;
+      return [k, k + now];
+    });
+    if (!keys.includes(f.key)) options.unshift([f.key, f.key || "(any)"]);
+    row("Value", select(options, f.key, (v) => set("key", v, (x) => (x.kind === "battery" ? suggestProfile(x) : fitCondition(x)))));
+  } else {
+    row("Value", text("key", { class: "name", placeholder: "e.g. battery" }),
+      h("span.dim", "the device hasn't reported since the daemon started"));
+  }
+
+  if (f.kind === "battery") {
+    const profiles = state.batteryProfiles.profiles;
+    if (!profiles.length) {
+      row("Profile", h("span.bad", `No battery profiles yet: add them to ${state.batteryProfiles.file || "battery_profiles.rhai"}`));
+    } else {
+      const options = profiles.map((p) => [p.name, `${p.name}  (${profileSummary(p)})`]);
+      if (f.profile && !findProfile(f.profile)) options.unshift([f.profile, `${f.profile} (doesn't exist)`]);
+      const chosen = findProfile(f.profile);
+      row("Profile", select(options, chosen ? chosen.name : f.profile, (v) => set("profile", v)),
+        chosen?.description ? h("span.dim", chosen.description) : null);
+    }
+  } else {
+    row("Notify", select(formConditions(f).map((c) => [c, c]), f.when, (v) => set("when", v, (x) => { x.threshold = ""; })));
+  }
+
+  const options = f.kind === "generic" && f.when === "is" ? formOptions(f) : [];
+  if (options.length) {
+    const labels = options.map((v) => formValueLabel(f, v));
+    const current = labels.find((l) => l.toLowerCase() === f.threshold.trim().toLowerCase()) ?? "";
+    row(f.kind === "battery" ? "Notify below" : "Threshold",
+      select([["", "off (don't notify)"], ...labels.map((l) => [l, l])], current, (v) => set("threshold", v)));
+  } else {
+    const unit = f.kind === "battery" ? "%" : formSpec(f)?.unit || "";
+    const step = (up) => h("button.step", {
+      title: up ? "Up" : "Down",
+      onclick: () => { stepThreshold(f, up); f.error = null; render(); },
+    }, up ? "+" : "−");
+    row(f.kind === "battery" ? "Notify below" : "Threshold",
+      step(false), text("threshold", { class: "value", inputMode: "decimal", placeholder: "off" }), step(true),
+      unit ? h("span.dim", unit) : null,
+      h("span.dim", "empty: don't notify"));
+  }
+  const levels = [["error", "error"], ["warn", "warn"], ["info", "info"]];
+  row("Level", select(levels, f.level, (v) => set("level", v)));
+  if (f.kind === "battery" || f.when !== "is") {
+    row("Margin", text("margin", { class: "value", inputMode: "decimal", placeholder: f.kind === "battery" ? String(BATTERY_MARGIN) : "0" }),
+      h("span.dim", "how far back past the threshold before the notification ends"));
+  }
+  row("Text", text("text", { class: "wide", placeholder: "the usual one; {value} is replaced by the value" }));
+  row("Silent after", text("silent", { class: "value", placeholder: "off" }),
+    h("span.dim", "e.g. 24h: notify when the device hasn't reported for that long"));
+  row("Silent level", select(levels, f.silentLevel, (v) => set("silentLevel", v)));
+
+  const title = f.replace ? `${deviceName(f.replace[0])} ${f.replace[1] || "(any)"}` : "New monitor";
+  return h("section.panel.details.monitor-form",
+    h("h2", title, h("span.dim", f.replace ? "change the monitor" : "add a monitor")),
+    h("div.actions", rows),
+    f.error ? h("p.bad.form-error", f.error) : null,
+    h("div.buttons",
+      h("button.primary", { onclick: () => saveMonitorForm(f) }, f.replace ? "Save" : "Add monitor"),
+      h("button", { onclick: () => { state.monitorForm = null; render(); } }, "Cancel"),
+      f.replace ? h("span.spacer") : null,
+      f.replace ? h("button.danger", {
+        onclick: () => {
+          const [id, key] = f.replace;
+          if (!confirm(`Stop monitoring ${deviceName(id)} ${key || "(any)"}?`)) return;
+          change({ RemoveMonitor: { device_id: id, key } }, () => { state.monitorForm = null; });
+        },
+      }, "Remove monitor") : null));
+}
+
 // ---- Pages -------------------------------------------------------------------
 
 function screen() {
@@ -1684,6 +2242,8 @@ function draw() {
   for (const a of document.querySelectorAll("header nav a")) {
     a.classList.toggle("active", a.dataset.screen === name);
   }
+  // Monitors only when they are on (as the TUI's menu).
+  document.querySelector('header nav a[data-screen="monitors"]')?.toggleAttribute("hidden", !state.monitorsEnabled);
   // Don't redraw under the user's typing or an open list, nor between
   // pressing and releasing a button (the click would be lost).
   if (editing() || pointerDown) return;
@@ -1700,6 +2260,7 @@ function draw() {
     ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
   const page = name === "config" ? () => renderConfig(arg, more)
     : name === "automations" ? renderAutomations
+    : name === "monitors" ? renderMonitors
     : renderHome;
   main.replaceChildren(...page());
   window.scrollTo(0, scroll);

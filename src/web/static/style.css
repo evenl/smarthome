@@ -200,3 +200,21 @@ table.grouped tr.row td:first-child, table.grouped tr.none td { padding-left: 28
 table.grouped tr.none td { color: var(--dim); }
 .locations .head { display: flex; align-items: center; gap: 10px; min-height: 30px; }
 .locations .head .name { font-weight: 600; }
+
+/* Monitors */
+.bar {
+  position: relative; display: inline-block; width: 120px; height: 10px; border-radius: 2px; vertical-align: middle;
+  background: linear-gradient(to right, var(--red) 0 33.33%, var(--yellow) 33.33% 66.67%, var(--green) 66.67% 100%);
+}
+.bar .rest { position: absolute; right: 0; top: 0; bottom: 0; background: var(--line); }
+.level { display: inline-flex; gap: 8px; align-items: center; white-space: nowrap; }
+.level .percent { min-width: 40px; text-align: right; }
+table.monitors td.now { white-space: nowrap; }
+.strong { font-weight: 600; }
+.monitor-form { margin-top: 14px; }
+.monitor-form .actions { padding-bottom: 12px; }
+.monitor-form input.wide { width: 340px; }
+.monitor-form input.value { width: 90px; }
+.monitor-form .form-error { margin: 0 14px 10px; }
+.details .buttons .spacer { flex: 1; }
+.empty pre { margin: 10px 0 0; color: var(--text); }

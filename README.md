@@ -74,6 +74,13 @@ So far it has:
     location ("New location…" makes one), or remove it (asks first).
   - **Locations:** each location with its devices, and "No location"; add,
     rename, remove (asks first when it has devices).
+- **Monitors** (when they are on): the table of the TUI's Monitors screen,
+  sorted by clicking a column header, with the level bars, states,
+  **Reported** and **Notify**. Click a row to change the monitor in the form
+  below it (Save, Cancel, or "Remove monitor", which asks first); "Add
+  monitor" opens the form for a new one. The form has the TUI's fields and
+  suggestions (the device whose battery isn't monitored yet, the profile
+  other monitors of the model use); −/+ step the threshold as `↑↓` do there.
 - **Automations:** the rules and triggers by file (foldable), with their
   state; the selected one's inputs with live values, what it does, its
   timers and state, and buttons to restart or end a running delay (ending
