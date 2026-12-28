@@ -57,6 +57,9 @@ pub struct NodeUpdate {
     /// Online/offline, if the update says.
     pub online: Option<bool>,
     pub values: Vec<(String, Value)>,
+    /// Kept by the broker and handed over on connecting (MQTT): not a sign
+    /// that the device reported just now.
+    pub retained: bool,
 }
 
 impl NodeUpdate {
@@ -69,6 +72,7 @@ impl NodeUpdate {
             info: Vec::new(),
             online: None,
             values: Vec::new(),
+            retained: false,
         }
     }
 }

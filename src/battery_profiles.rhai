@@ -1,4 +1,4 @@
-// Battery profiles for the Battery monitor, written in Rhai (https://rhai.rs).
+// Battery profiles for battery monitors, written in Rhai (https://rhai.rs).
 //
 // Each profile("name", #{ ... }) defines a profile that a monitor chooses by
 // name. Its fields:
@@ -18,7 +18,7 @@
 //
 // A monitor picks a profile by name, so a change here changes every monitor
 // using it. The daemon picks up changes to this file while it runs; mistakes
-// are shown on the Battery monitor screen. Zigbee2MQTT reports `voltage` in
+// are shown on the Monitors screen. Zigbee2MQTT reports `voltage` in
 // millivolts, so use the (mV) profiles there.
 
 profile("Percent", #{

@@ -2,11 +2,11 @@
 
 mod automations;
 mod available;
-mod batteries;
 mod devices;
 pub(crate) mod history;
 mod locations;
 mod menu;
+mod monitors;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
@@ -31,12 +31,13 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Available => available::draw(f, main, app),
         Screen::MyDevices => devices::draw(f, main, app),
         Screen::Locations => locations::draw(f, main, app),
-        Screen::Batteries => batteries::draw(f, main, app),
+        Screen::Monitors => monitors::draw(f, main, app),
         Screen::History => history::draw(f, main, app),
         Screen::Automations => automations::draw(f, main, app),
     }
     draw_status(f, status, app);
     automations::draw_choices(f, app);
+    automations::draw_confirm_timer(f, app);
     devices::draw_control(f, app);
     if let Some(index) = app.history_devices {
         history::draw_devices(f, app, index);
@@ -44,8 +45,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(picker) = &app.picker {
         locations::draw_picker(f, app, picker);
     }
-    if let Some(form) = &app.battery_form {
-        batteries::draw_form(f, app, form);
+    if let Some(form) = &app.monitor_form {
+        monitors::draw_form(f, app, form);
+    }
+    if let Some(index) = app.notification_filter {
+        menu::draw_filter(f, app, index);
     }
     if let Some(naming) = &app.naming {
         draw_naming(f, app, naming);
@@ -707,6 +711,8 @@ mod tests {
             source: String::new(),
             friendly_name: Some("Old lamp".into()),
             location: None,
+            vendor: None,
+            model: None,
         });
         app.focus = Pane::Mine;
         assert!(render(&app, 100, 30).contains("not been seen"));

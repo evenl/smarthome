@@ -21,7 +21,12 @@ use crate::{history, store};
 const EVENT_BUFFER: usize = 8192;
 
 enum Cmd {
-    Request(Request, oneshot::Sender<Result<Reply, String>>),
+    /// A request, and the frontend it came from.
+    Request(
+        Box<Request>,
+        Option<String>,
+        oneshot::Sender<Result<Reply, String>>,
+    ),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -55,12 +60,14 @@ pub fn open_hub(config: &Config, dir: &Path) -> Result<(Hub, Vec<Box<dyn Source>
     hub.use_log(&config.log, dir);
     hub.use_catalog_file(dir.join("catalog.toml"));
     hub.use_home(config.home.as_ref().map(|h| (h.latitude, h.longitude)));
-    hub.use_batteries(config.batteries.enabled);
-    if config.batteries.enabled {
+    hub.use_monitors(config.monitors.enabled);
+    if config.monitors.enabled {
         hub.watch_profiles(&dir.join("battery_profiles.rhai"));
     }
     // Device values as last recorded, before the rules first look at them.
     hub.restore_values();
+    // The mappers first: the rules may send commands as they start.
+    hub.watch_mappers(dir);
     hub.watch_automations(dir);
     Ok((hub, sources))
 }
@@ -84,8 +91,8 @@ pub fn start(
             tokio::select! {
                 Some((source, event)) = sources.recv() => hub.on_source(source, event),
                 cmd = rx.recv() => match cmd {
-                    Some(Cmd::Request(request, reply)) => {
-                        let result = hub.request(request);
+                    Some(Cmd::Request(request, from, reply)) => {
+                        let result = hub.request_from(*request, from);
                         // Events first, so a frontend sees the new state with the reply.
                         for event in hub.take_events() {
                             let _ = events.send(event);
@@ -125,9 +132,18 @@ pub fn start(
 
 impl Handle {
     pub async fn request(&self, request: Request) -> Result<Reply, String> {
+        self.request_from(request, None).await
+    }
+
+    /// A request from the frontend `from` (named in the log).
+    pub async fn request_from(
+        &self,
+        request: Request,
+        from: Option<String>,
+    ) -> Result<Reply, String> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Cmd::Request(request, tx))
+            .send(Cmd::Request(Box::new(request), from, tx))
             .await
             .map_err(|_| "the daemon is shutting down".to_string())?;
         rx.await
@@ -179,7 +195,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite>(stream: S, handle: Handle) -> Resu
                     Ok(msg) => msg,
                     Err(e) => bail!("bad message from frontend: {e}"),
                 };
-                let result = handle.request(msg.request).await;
+                let result = handle.request_from(msg.request, msg.from).await;
                 if let Ok(Reply::Snapshot(snapshot)) = &result {
                     after = Some(snapshot.seq);
                 }
@@ -355,7 +371,12 @@ mod tests {
         );
 
         let request = |id, request| {
-            let mut line = serde_json::to_vec(&ClientMsg { id, request }).unwrap();
+            let mut line = serde_json::to_vec(&ClientMsg {
+                id,
+                request,
+                from: None,
+            })
+            .unwrap();
             line.push(b'\n');
             line
         };

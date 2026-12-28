@@ -1,5 +1,5 @@
 //! smarthomed: the daemon. It stays connected to the data sources, keeps
-//! My devices, the history, the battery monitor and the automations, and
+//! My devices, the history, the monitors and the automations, and
 //! serves the TUI (`smarthome`) over a Unix socket.
 
 use std::path::{Path, PathBuf};

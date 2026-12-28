@@ -37,7 +37,7 @@ impl Detector for Zigbee2mqtt {
         }
         if parts[1] == "bridge" {
             return Some(if parts.len() == 3 && parts[2] == "devices" {
-                devices(payload)
+                devices(&self.base, payload)
             } else {
                 Vec::new()
             });
@@ -65,8 +65,10 @@ impl Detector for Zigbee2mqtt {
     }
 }
 
-/// Zigbee2MQTT's device list (`<base>/bridge/devices`).
-fn devices(payload: &[u8]) -> Vec<NodeUpdate> {
+/// Zigbee2MQTT's device list (`<base>/bridge/devices`). Each device's
+/// topic (`<base>/<friendly name>`) goes in its info as `topic`, so it can
+/// be controlled before it has sent anything.
+fn devices(base: &str, payload: &[u8]) -> Vec<NodeUpdate> {
     let Ok(list) = serde_json::from_slice::<Vec<serde_json::Value>>(payload) else {
         return Vec::new();
     };
@@ -95,6 +97,7 @@ fn devices(payload: &[u8]) -> Vec<NodeUpdate> {
                 update.info.push((key.to_string(), s.to_string()));
             }
         }
+        update.info.push(("topic".into(), format!("{base}/{name}")));
         updates.push(update);
     }
     updates

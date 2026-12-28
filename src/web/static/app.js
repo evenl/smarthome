@@ -1,0 +1,1740 @@
+// The smarthome web app: the daemon's state over a WebSocket, drawn as
+// pages. The protocol is the daemon's own (see src/protocol.rs); the web
+// server wraps what the daemon sends as {type: "server", msg}.
+
+const LEVELS = ["error", "warn", "info", "debug", "trace"];
+const SORT_COLUMNS = ["Name", "Location", "Type", "Vendor"];
+const RETRY_MS = 2000;
+
+// ---- State -----------------------------------------------------------------
+
+const state = {
+  ws: null,
+  daemon: "connecting", // "connecting" | "connected" | "disconnected"
+  daemonError: null,
+  synced: false,
+  seq: 0,
+  sources: [],
+  messageCount: 0,
+  nodes: new Map(),
+  devices: [],
+  locations: [],
+  notifications: [],
+  windowLevel: "info",
+  history: null,
+  automations: { rules: [], triggers: [], variables: [], files: [], folder: null, error: null, paused: false },
+  ruleStates: [],
+  triggerStates: [],
+  variables: new Map(), // variable ID -> value
+  controls: {}, // device ID -> the values that can be set
+  // When this page saw each trigger fire (so it can stand out a moment).
+  triggerSeen: new Map(), // name -> { count, at }
+  // What the browser remembers (like the TUI's tui_state.toml).
+  ui: loadUi(),
+  selectedDevice: null,
+  selectedAvailable: null,
+  availableFilter: "",
+  // The open text field of Configuration (renaming, adding): { key, value }.
+  form: null,
+  // The Add form of Available devices: { id, name, location }.
+  adding: null,
+  filterOpen: false,
+  nextId: 1,
+  pending: new Map(), // request id -> what to do with the reply
+};
+
+function loadUi() {
+  const defaults = { levels: null, hiddenSources: [], sort: { column: "Name", ascending: true } };
+  try {
+    return { ...defaults, ...JSON.parse(localStorage.getItem("smarthome-ui") || "{}") };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveUi() {
+  localStorage.setItem("smarthome-ui", JSON.stringify(state.ui));
+}
+
+// ---- Connection ------------------------------------------------------------
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${scheme}://${location.host}/ws`);
+  state.ws = ws;
+  ws.onmessage = (e) => onMessage(JSON.parse(e.data));
+  ws.onclose = (e) => {
+    state.ws = null;
+    state.synced = false;
+    state.daemon = "disconnected";
+    state.daemonError = e.code === 1006 && !state.everOpened
+      ? "Can't reach the web server (or the login ran out)"
+      : "Lost the connection to the web server";
+    render();
+    // A login that ran out: the page itself redirects to /login.
+    fetch("/app.js", { method: "HEAD", cache: "no-store" })
+      .then((r) => { if (r.status === 401) location.href = "/login"; })
+      .catch(() => {});
+    setTimeout(connect, RETRY_MS);
+  };
+  ws.onopen = () => { state.everOpened = true; };
+}
+
+function send(request, onReply) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    toast("Not connected", true);
+    return;
+  }
+  const id = state.nextId++;
+  state.pending.set(id, onReply || ((result) => {
+    if ("Ok" in result && result.Ok.Done) toast(result.Ok.Done);
+  }));
+  state.ws.send(JSON.stringify({ id, request }));
+}
+
+function onMessage(m) {
+  switch (m.type) {
+    case "connected":
+      state.daemon = "connected";
+      state.daemonError = null;
+      state.synced = false;
+      send("Snapshot", (result) => {
+        if ("Err" in result) return toast(result.Err, true);
+        applySnapshot(result.Ok.Snapshot);
+      });
+      break;
+    case "disconnected":
+      state.daemon = "disconnected";
+      state.daemonError = m.reason;
+      state.synced = false;
+      break;
+    case "error":
+      toast(m.error, true);
+      break;
+    case "server":
+      onServer(m.msg);
+      break;
+  }
+  render();
+}
+
+function onServer(msg) {
+  if (msg.Event) {
+    const { seq, event } = msg.Event;
+    if (state.synced && seq > state.seq) {
+      state.seq = seq;
+      applyEvent(event);
+    }
+  } else if (msg.Reply) {
+    const { id, result } = msg.Reply;
+    const handler = state.pending.get(id);
+    state.pending.delete(id);
+    if (!handler) return;
+    if ("Err" in result) toast(result.Err, true);
+    else handler(result);
+  }
+}
+
+function applySnapshot(s) {
+  state.seq = s.seq;
+  state.sources = s.sources;
+  state.messageCount = s.message_count;
+  state.nodes = new Map(s.nodes.map((n) => [n.id, n]));
+  state.devices = s.devices;
+  state.locations = s.locations;
+  state.notifications = s.notifications;
+  state.windowLevel = s.window_level;
+  state.history = s.history;
+  state.automations = s.automations;
+  state.ruleStates = s.rule_states;
+  setTriggerStates(s.trigger_states, false);
+  state.variables = new Map(s.variables);
+  state.controls = s.controls || {};
+  state.synced = true;
+}
+
+function applyEvent(event) {
+  const [kind, data] = typeof event === "string" ? [event, null] : Object.entries(event)[0];
+  switch (kind) {
+    case "SourceStatus":
+      if (state.sources[data.source]) state.sources[data.source].status = data.status;
+      break;
+    case "Node":
+      state.nodes.set(data.id, data);
+      break;
+    case "Values": {
+      const node = state.nodes.get(data.id);
+      if (!node) break;
+      node.last_seen = data.last_seen;
+      node.last_report = data.last_report;
+      node.online = data.online;
+      for (const [key, property] of data.values) {
+        node.properties[key] = property;
+        if (!node.topics.includes(property.topic)) node.topics.push(property.topic);
+      }
+      break;
+    }
+    case "Devices": state.devices = data; break;
+    case "Automations": state.automations = data; break;
+    case "RuleStates": state.ruleStates = data; break;
+    case "TriggerStates": setTriggerStates(data, true); break;
+    case "Variables": state.variables = new Map(data); break;
+    case "Controls": state.controls = data; break;
+    case "Locations": state.locations = data; break;
+    case "Notifications": state.notifications = data; break;
+    case "MessageCount": state.messageCount = data; break;
+    // The rest is for pages still to come.
+  }
+}
+
+// ---- Helpers ---------------------------------------------------------------
+
+/** h("div.class", {attrs}, children...) */
+function h(tag, attrs, ...children) {
+  const [name, ...classes] = tag.split(".");
+  const el = document.createElement(name);
+  if (classes.length) el.className = classes.join(" ");
+  if (attrs && (typeof attrs !== "object" || attrs instanceof Node || Array.isArray(attrs))) {
+    children.unshift(attrs);
+    attrs = null;
+  }
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className += (el.className ? " " : "") + v;
+    else if (k in el && k !== "list") el[k] = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+let toastTimer;
+function toast(text, error = false) {
+  const el = document.getElementById("toast");
+  el.textContent = text;
+  el.className = "show" + (error ? " error" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = ""; }, error ? 6000 : 3000);
+}
+
+/** A value as the daemon prints it (whole numbers without decimals). */
+function valueText(v) {
+  if (v === null || v === undefined) return "null";
+  return String(v);
+}
+
+/** Time since `ts` (unix ms), e.g. 5s, 3m, 2h, 4d. */
+function age(ts) {
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** 14:03 today, else e.g. Dec 20 14:03. */
+function when(ts) {
+  const t = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  const time = `${pad(t.getHours())}:${pad(t.getMinutes())}`;
+  return t.toDateString() === new Date().toDateString()
+    ? time
+    : `${MONTHS[t.getMonth()]} ${pad(t.getDate())} ${time}`;
+}
+
+function locationName(id) {
+  return state.locations.find((l) => l.id === id)?.name ?? null;
+}
+
+function displayName(device) {
+  return device.friendly_name || device.name;
+}
+
+function statusDot(node) {
+  const cls = !node ? "never" : node.online === true ? "on" : node.online === false ? "off" : "unknown";
+  const title = !node ? "not seen since start" : node.online === true ? "online"
+    : node.online === false ? "offline" : "unknown";
+  return h("span.dot." + cls, { title });
+}
+
+// ---- Values (as the TUI's model.rs) ------------------------------------------
+
+function range(spec) {
+  const f = (v) => (v === null || v === undefined ? "" : valueText(v));
+  return `${f(spec.min)}..${f(spec.max)}`;
+}
+
+/** Short type summary, e.g. `number % 0..100`, `enum (3)`, `bool rw`. */
+function typeSummary(spec) {
+  let s = spec.type;
+  if (spec.type === "number") {
+    if (spec.unit) s += ` ${spec.unit}`;
+    if (spec.min !== null || spec.max !== null) s += ` ${range(spec)}`;
+  } else if (spec.type === "enum") {
+    s = `enum (${spec.values ? spec.values.length : 0})`;
+  }
+  if (spec.access === "write") s += " w";
+  if (spec.access === "readwrite") s += " rw";
+  return s;
+}
+
+/** The typed value, or {error}. */
+function interpret(spec, raw) {
+  if (raw === null) return { value: null };
+  switch (spec.type) {
+    case "bool": {
+      if (typeof raw === "boolean") return { value: raw };
+      const text = String(raw).toLowerCase();
+      if (spec.true_value && spec.false_value) {
+        if (text === spec.true_value.toLowerCase()) return { value: true };
+        if (text === spec.false_value.toLowerCase()) return { value: false };
+        return { error: `expected ${spec.true_value} or ${spec.false_value}` };
+      }
+      if (["on", "true", "1", "yes"].includes(text)) return { value: true };
+      if (["off", "false", "0", "no"].includes(text)) return { value: false };
+      return { error: "expected on/off" };
+    }
+    case "number": {
+      const n = typeof raw === "number" ? raw
+        : typeof raw === "string" && raw.trim() !== "" ? Number(raw.trim()) : NaN;
+      if (Number.isNaN(n)) return { error: "expected a number" };
+      if ((spec.min !== null && n < spec.min) || (spec.max !== null && n > spec.max)) {
+        return { error: `outside ${range(spec)}` };
+      }
+      return { value: n };
+    }
+    case "enum": {
+      const text = valueText(raw);
+      const values = spec.values || [];
+      const found = values.find((v) => v === text)
+        ?? values.find((v) => v.toLowerCase() === text.toLowerCase());
+      return found !== undefined ? { value: found } : { error: `not one of ${values.join("|")}` };
+    }
+    default:
+      return { value: valueText(raw) };
+  }
+}
+
+function boolLabel(spec, b) {
+  return b ? (spec.true_value || "true") : (spec.false_value || "false");
+}
+
+function displayValue(spec, v) {
+  if (v === null) return "—";
+  if (typeof v === "boolean") return boolLabel(spec, v);
+  return spec.unit ? `${valueText(v)} ${spec.unit}` : valueText(v);
+}
+
+function specs(node) {
+  return node?.recognition?.model?.value || [];
+}
+
+const AVAILABILITY_KEYS = ["availability", "online", "LWT"];
+/** Whether the value is stored in the history (catalog.rs `records`). */
+function records(node, key) {
+  const values = specs(node);
+  if (!values.length) return true;
+  const spec = values.find((v) => v.key === key);
+  if (spec) return spec.history;
+  return AVAILABILITY_KEYS.includes(key);
+}
+
+// ---- Status bar --------------------------------------------------------------
+
+function renderStatus() {
+  const el = document.getElementById("status");
+  el.replaceChildren();
+  if (state.daemon !== "connected" || !state.synced) {
+    el.append(state.daemon === "disconnected"
+      ? h("span.bad", `○ ${state.daemonError || "Disconnected from the daemon"}`)
+      : h("span.warn", "◌ Connecting to the daemon…"));
+    return;
+  }
+  for (const s of state.sources) {
+    const what = state.sources.length === 1 ? s.address : `${s.name} ${s.address}`;
+    if (s.status === "Connected") el.append(h("span.ok", `● Connected to ${what}`));
+    else if (s.status === "Connecting") el.append(h("span.warn", `◌ Connecting to ${what}`));
+    else el.append(h("span.bad", `○ ${what}: ${s.status.Disconnected}`));
+  }
+  el.append(h("span", `${state.nodes.size} nodes`), h("span", `${state.messageCount} messages`));
+}
+
+// ---- Notifications -----------------------------------------------------------
+
+function sourceKind(source) {
+  return source.split(" · ")[0];
+}
+
+function shownLevels() {
+  if (state.ui.levels) return state.ui.levels;
+  const window = LEVELS.indexOf(state.windowLevel);
+  return LEVELS.filter((_, i) => i <= window);
+}
+
+/** The notifications shown, newest first. */
+function shownNotifications() {
+  const levels = shownLevels();
+  return [...state.notifications]
+    .reverse()
+    .filter((n) => levels.includes(n.level))
+    .filter((n) => !state.ui.hiddenSources.includes(sourceKind(n.source)));
+}
+
+function filterLabel() {
+  const levels = shownLevels();
+  let label = levels.length === 0 ? "no levels"
+    : levels.length === LEVELS.length ? "all levels"
+    : LEVELS.filter((l) => levels.includes(l)).join(", ");
+  const hidden = state.ui.hiddenSources.length;
+  if (hidden === 1) label += " · 1 source hidden";
+  else if (hidden > 1) label += ` · ${hidden} sources hidden`;
+  return label;
+}
+
+function renderFilterMenu() {
+  const levels = shownLevels();
+  const sources = [...new Set([
+    ...state.notifications.map((n) => sourceKind(n.source)),
+    ...state.ui.hiddenSources,
+  ])].sort();
+  const count = (f) => state.notifications.filter(f).length;
+  const toggleLevel = (level) => {
+    const set = new Set(shownLevels());
+    set.has(level) ? set.delete(level) : set.add(level);
+    state.ui.levels = LEVELS.filter((l) => set.has(l));
+    saveUi();
+    render();
+  };
+  const toggleSource = (source) => {
+    const hidden = state.ui.hiddenSources;
+    state.ui.hiddenSources = hidden.includes(source)
+      ? hidden.filter((s) => s !== source)
+      : [...hidden, source].sort();
+    saveUi();
+    render();
+  };
+  return h("div.filter-menu", { onclick: (e) => e.stopPropagation() },
+    h("h3", "Levels"),
+    LEVELS.map((level) => h("label",
+      h("input", { type: "checkbox", checked: levels.includes(level), onchange: () => toggleLevel(level) }),
+      h("span.lvl-" + levelClass(level), level),
+      h("span.dim", `(${count((n) => n.level === level)})`))),
+    sources.length ? h("h3", "Sources") : null,
+    sources.map((source) => h("label",
+      h("input", {
+        type: "checkbox",
+        checked: !state.ui.hiddenSources.includes(source),
+        onchange: () => toggleSource(source),
+      }),
+      source,
+      h("span.dim", `(${count((n) => sourceKind(n.source) === source)})`))),
+    h("div.row-buttons",
+      h("button", {
+        onclick: () => {
+          state.ui.levels = [...LEVELS];
+          state.ui.hiddenSources = [];
+          saveUi();
+          render();
+        },
+      }, "Show all"),
+      h("button", {
+        onclick: () => { state.ui.levels = null; saveUi(); render(); },
+        title: `The levels the daemon's [log] window_level shows (${state.windowLevel} and above)`,
+      }, "Default levels")));
+}
+
+function levelClass(level) {
+  return { error: "error", warn: "warning", info: "info", debug: "debug", trace: "debug" }[level];
+}
+
+function renderHome() {
+  const shown = shownNotifications();
+  const filter = h("span.filter",
+    h("button", {
+      onclick: (e) => { e.stopPropagation(); state.filterOpen = !state.filterOpen; render(); },
+    }, "Filter ▾"),
+    state.filterOpen ? renderFilterMenu() : null);
+  const panel = h("section.panel",
+    h("h2",
+      `Notifications (${shown.length})`,
+      h("span.dim", filterLabel()),
+      h("span.spacer"),
+      filter,
+      h("button", {
+        disabled: shown.length === 0,
+        onclick: () => {
+          const ids = shown.map((n) => n.id);
+          if (confirm(`Dismiss the ${ids.length} notifications shown?`)) {
+            send({ DismissNotification: { ids } });
+          }
+        },
+      }, "Dismiss shown")));
+  if (!shown.length) {
+    panel.append(h("div.empty", "No notifications"));
+    return [panel];
+  }
+  panel.append(h("table",
+    h("thead", h("tr", h("th", "When"), h("th", "Level"), h("th", "Source"), h("th", "Text"), h("th"))),
+    h("tbody", shown.map((n) => h("tr.notification",
+      h("td.when", n.ended ? `${when(n.created)}→${when(n.ended)}` : when(n.created)),
+      h("td.level.lvl-" + levelClass(n.level), n.level.toUpperCase()),
+      h("td.dim", n.source),
+      h("td", { class: n.ended ? "dim" : null }, n.text),
+      h("td.actions",
+        sourceKind(n.source).toLowerCase().startsWith("automation") && !n.ended
+          ? h("button", {
+            title: "Away for an hour; back then if the rule is still on",
+            onclick: () => send({ SnoozeNotification: { id: n.id } }),
+          }, "Snooze")
+          : null,
+        " ",
+        h("button", { onclick: () => send({ DismissNotification: { ids: [n.id] } }) }, "Dismiss")))))));
+  return [panel];
+}
+
+// ---- My devices --------------------------------------------------------------
+
+function sortKey(device, column) {
+  const node = state.nodes.get(device.id);
+  let key = null;
+  switch (column) {
+    case "Name": key = displayName(device); break;
+    case "Location": key = locationName(device.location); break;
+    case "Type": {
+      const kind = node?.recognition?.kind;
+      key = kind && kind !== "unknown" ? kind : null;
+      break;
+    }
+    case "Vendor": key = node?.info?.vendor ?? null; break;
+  }
+  return key === null ? null : key.toLowerCase();
+}
+
+function deviceOrder() {
+  const { column, ascending } = state.ui.sort;
+  return [...state.devices].sort((a, b) => {
+    const [x, y] = [sortKey(a, column), sortKey(b, column)];
+    let c = 0;
+    if (x === null && y !== null) c = 1;
+    else if (x !== null && y === null) c = -1;
+    else if (x !== null && y !== null) c = ascending ? x.localeCompare(y) : y.localeCompare(x);
+    return c
+      || displayName(a).toLowerCase().localeCompare(displayName(b).toLowerCase())
+      || a.id.localeCompare(b.id);
+  });
+}
+
+function renderDeviceTable() {
+  const panel = h("section.panel", h("h2", `My devices (${state.devices.length})`));
+  if (!state.devices.length) {
+    panel.append(h("div.empty", "No devices yet. Add some in ",
+      h("a", { href: "#config/available" }, "Available devices"), "."));
+    return panel;
+  }
+  const { column, ascending } = state.ui.sort;
+  const header = SORT_COLUMNS.map((c) => h("th.sort", {
+    class: c === column ? "sorted" : null,
+    onclick: () => {
+      state.ui.sort = c === column ? { column, ascending: !ascending } : { column: c, ascending: true };
+      saveUi();
+      render();
+    },
+  }, c === column ? `${c} ${ascending ? "▲" : "▼"}` : c));
+  panel.append(h("table",
+    h("thead", h("tr", h("th"), header)),
+    h("tbody", deviceOrder().map((d) => {
+      const node = state.nodes.get(d.id);
+      const kind = node?.recognition?.kind;
+      const offline = !node || node.online === false;
+      return h("tr.row", {
+        class: [d.id === state.selectedDevice ? "selected" : "", offline ? "offline" : ""].join(" ").trim() || null,
+        onclick: () => { state.selectedDevice = d.id; location.hash = `#config/devices/${encodeURIComponent(d.id)}`; },
+      },
+      h("td", statusDot(node)),
+      h("td", displayName(d)),
+      h("td.cyan", locationName(d.location) ?? ""),
+      h("td.kind", kind && kind !== "unknown" ? kind : "?"),
+      h("td.dim", node?.info?.vendor ?? ""));
+    }))));
+  return panel;
+}
+
+const INFO_LABELS = {
+  vendor: "Vendor", model: "Model", description: "Description", ieee_address: "IEEE address",
+  type: "Zigbee role", device_name: "Device name", ip: "IP address", hostname: "Hostname",
+  mac: "MAC", version: "Firmware",
+};
+
+function infoLabel(key) {
+  if (INFO_LABELS[key]) return INFO_LABELS[key];
+  const label = key.replaceAll("_", " ");
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+const PROTOCOL_LABELS = { zigbee2mqtt: "z2m", tasmota: "tasmota", shelly: "shelly", plain: "plain" };
+
+function renderDetails(device) {
+  const node = state.nodes.get(device.id);
+  if (!node) {
+    return h("section.panel.details", h("h2", displayName(device)),
+      deviceActions(device),
+      h("div.empty", `${displayName(device)} (${PROTOCOL_LABELS[device.protocol] || device.protocol}) has not been seen since start.`));
+  }
+  const title = device.friendly_name ? `${device.friendly_name} (${node.name})` : node.name;
+  const r = node.recognition;
+  const kind = r.kind === "unknown" ? "Unknown (not in catalog)"
+    : r.by && r.by !== "Catalog" ? `${r.kind} (guessed from ${r.by.toLowerCase()})` : r.kind;
+  const status = node.online === true ? ["online", "ok"] : node.online === false ? ["offline", "bad"] : ["unknown", "dim"];
+  const info = [
+    ["Type", h("span.kind", kind)],
+    ["Status", h("span." + status[1], `${status[0]}, last seen ${age(node.last_seen)} ago`)],
+  ];
+  if (node.last_report) info.push(["Last report", `${age(node.last_report)} ago`]);
+  if (r.product) info.push(["Product", r.product]);
+  const first = ["vendor", "model", "description"];
+  const keys = Object.keys(node.info).sort((a, b) => {
+    const [ia, ib] = [first.indexOf(a), first.indexOf(b)].map((i) => (i < 0 ? first.length : i));
+    return ia - ib || a.localeCompare(b);
+  });
+  for (const k of keys) info.push([infoLabel(k), node.info[k]]);
+  if (node.source) info.push(["Source", node.source]);
+  info.push(["Protocol", node.protocol]);
+  info.push(["ID", node.id]);
+  if (node.topics.length) {
+    const more = node.topics.length - 1;
+    info.push(["Topics", more ? `${node.topics[0]} (+${more} more)` : node.topics[0]]);
+  }
+  const unrecorded = Object.keys(node.properties).some((k) => !records(node, k));
+  return h("section.panel.details",
+    h("h2", title),
+    deviceActions(device),
+    h("div.info", info.map(([label, value]) => [h("span.label", label), h("span", value)])),
+    h("h3", "Values", unrecorded ? h("span.warn.dim", "⊘ not in history") : null),
+    renderValues(node),
+    renderControl(device, node));
+}
+
+function renderValues(node) {
+  const list = specs(node);
+  const rows = [];
+  for (const spec of list) {
+    let value, cls = "value", ageText = "";
+    if (spec.access === "write") {
+      value = "(command only)"; cls += " missing";
+    } else {
+      const p = node.properties[spec.key];
+      if (!p) {
+        value = "—"; cls += " missing";
+      } else {
+        ageText = age(p.updated_at);
+        const typed = interpret(spec, p.value);
+        if ("error" in typed) { value = `${valueText(p.value)} ⚠ ${typed.error}`; cls += " invalid"; }
+        else value = displayValue(spec, typed.value);
+      }
+    }
+    rows.push(h("tr",
+      h("td", { title: spec.description || "" }, spec.key),
+      h("td.mark", records(node, spec.key) ? "" : "⊘"),
+      h("td." + cls.split(" ").join("."), value),
+      h("td.type", typeSummary(spec)),
+      h("td.age", ageText)));
+  }
+  const others = Object.entries(node.properties)
+    .filter(([k]) => !list.some((s) => s.key === k))
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (list.length && others.length) {
+    const model = node.recognition.model;
+    const name = model ? `${model.vendor || ""} ${model.model}`.trim() : "";
+    rows.push(h("tr.heading",
+      h("td", "not in model"), h("td"),
+      h("td", { colSpan: 3 }, `${others.length === 1 ? "1 value" : `${others.length} values`} · ${name}`)));
+  }
+  for (const [k, p] of others) {
+    rows.push(h("tr",
+      h("td", k),
+      h("td.mark", records(node, k) ? "" : "⊘"),
+      h("td.value", valueText(p.value)),
+      h("td.type"),
+      h("td.age", age(p.updated_at))));
+  }
+  if (!rows.length) return h("div.empty", "No values yet");
+  return h("table.values",
+    h("thead", h("tr", h("th", "Key"), h("th"), h("th", "Value"), h("th", "Type"), h("th", "Age"))),
+    h("tbody", rows));
+}
+
+/** The values that can be set, as the daemon says (through the device's mapper). */
+function settable(node) {
+  return state.controls[node.id] || [];
+}
+
+function setValue(device, key, value) {
+  send({ SetDeviceValue: { device_id: device.id, key, value } });
+}
+
+function renderControl(device, node) {
+  const values = settable(node);
+  if (!values.length) return null;
+  const rows = values.map((spec) => {
+    const raw = node.properties[spec.key]?.value;
+    const current = raw === undefined ? "–" : valueText(raw);
+    let input;
+    if (spec.type === "bool") {
+      const on = raw === undefined ? false : interpret(spec, raw).value === true;
+      // Labelled with what it does; Now shows the state.
+      input = h("button.toggle", {
+        class: on ? null : "turn-on",
+        onclick: () => {
+          // The other one, as the device writes it.
+          const value = typeof raw === "boolean" && !spec.true_value
+            ? !on
+            : on ? (spec.false_value || "OFF") : (spec.true_value || "ON");
+          setValue(device, spec.key, value);
+        },
+      }, on ? "Turn off" : "Turn on");
+    } else if (spec.type === "enum") {
+      const select = h("select", {
+        onchange: () => { select.blur(); setValue(device, spec.key, select.value); },
+      }, (spec.values || []).map((v) => h("option", { value: v, selected: v === current }, v)));
+      if (!(spec.values || []).includes(current)) {
+        select.prepend(h("option", { value: "", selected: true, disabled: true }, current));
+      }
+      input = select;
+    } else {
+      const number = spec.type === "number";
+      const field = h("input", {
+        type: number ? "number" : "text",
+        value: raw === undefined || raw === null ? "" : valueText(raw),
+        min: spec.min ?? undefined,
+        max: spec.max ?? undefined,
+        step: "any",
+      });
+      const go = () => {
+        if (number) {
+          const n = Number(field.value.trim());
+          if (field.value.trim() === "" || Number.isNaN(n)) return toast(`${spec.key} needs a number`, true);
+          setValue(device, spec.key, n);
+        } else {
+          setValue(device, spec.key, field.value);
+        }
+      };
+      field.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+      input = h("span", field, " ", h("button", { onclick: go }, "Set"));
+    }
+    const kind = spec.values ? spec.values.join(" / ")
+      : spec.min !== null && spec.max !== null ? `${valueText(spec.min)} – ${valueText(spec.max)}${spec.unit ? " " + spec.unit : ""}` : "";
+    return h("tr", h("td", spec.key), h("td.cyan", current), h("td", input), h("td.range", kind));
+  });
+  return [
+    h("h3", "Control"),
+    h("table.control", { id: "control" },
+      h("thead", h("tr", h("th", "Key"), h("th", "Now"), h("th", "Set"), h("th"))),
+      h("tbody", rows)),
+  ];
+}
+
+function renderDevices() {
+  if (state.selectedDevice && !state.devices.some((d) => d.id === state.selectedDevice)) {
+    state.selectedDevice = null;
+  }
+  if (!state.selectedDevice && state.devices.length) state.selectedDevice = deviceOrder()[0].id;
+  const device = state.devices.find((d) => d.id === state.selectedDevice);
+  return [h("div.devices",
+    renderDeviceTable(),
+    device ? renderDetails(device) : h("section.panel.details", h("div.empty", "Nothing selected.")))];
+}
+
+// ---- Configuration -----------------------------------------------------------
+
+const CONFIG_TABS = [
+  ["available", "Available devices"],
+  ["devices", "My devices"],
+  ["locations", "Locations"],
+];
+
+/**
+ * A button that opens a text field in its place (`key` names it), with Save
+ * and Cancel; Enter saves, Escape cancels. `save(text)` sends the request.
+ */
+function textEditor(key, label, initial, save, placeholder = "") {
+  if (state.form?.key !== key) {
+    return h("button", {
+      onclick: () => { state.form = { key, value: initial }; render(); },
+    }, label);
+  }
+  // Letting go of the focus first: the page isn't redrawn under typing.
+  const close = () => { state.form = null; document.activeElement?.blur(); render(); };
+  const field = h("input.name", {
+    type: "text", value: state.form.value, placeholder, "data-autofocus": true,
+    oninput: () => { state.form.value = field.value; },
+  });
+  const go = () => {
+    const text = field.value.trim();
+    if (!text) return toast("Give it a name", true);
+    save(text, close);
+  };
+  field.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") go();
+    if (e.key === "Escape") close();
+  });
+  return h("span.editor", field, h("button.primary", { onclick: go }, "Save"), h("button", { onclick: close }, "Cancel"));
+}
+
+/** Sends `request`; on success shows the reply and runs `then`. */
+function change(request, then) {
+  send(request, (result) => {
+    if (result.Ok?.Done) toast(result.Ok.Done);
+    if (then) then();
+  });
+}
+
+/** The location choice for a device of My devices; "New location…" asks a name. */
+function locationPicker(device) {
+  const key = `newloc:${device.id}`;
+  if (state.form?.key === key) {
+    return textEditor(key, "", "", (name, done) =>
+      change({ AddLocation: { name, device: device.id } }, done), "New location");
+  }
+  const select = h("select", {
+    title: "Location",
+    onchange: () => {
+      select.blur();
+      if (select.value === "new") {
+        state.form = { key, value: "" };
+        render();
+        return;
+      }
+      const location = select.value === "" ? null : Number(select.value);
+      change({ SetLocation: { id: device.id, location } });
+    },
+  },
+  h("option", { value: "", selected: device.location === null || device.location === undefined }, "No location"),
+  sortedLocations().map((l) => h("option", { value: String(l.id), selected: l.id === device.location }, l.name)),
+  h("option", { value: "new" }, "New location…"));
+  return select;
+}
+
+function sortedLocations() {
+  return [...state.locations].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+}
+
+/** Rename, location and remove, for a device of My devices: each control
+ * labelled with what it changes. */
+function deviceActions(device) {
+  const name = displayName(device);
+  const renaming = state.form?.key === `rename:${device.id}`;
+  return h("div.actions",
+    h("span.label", "Name"),
+    h("span.row",
+      renaming ? null : h("span.current", name),
+      textEditor(`rename:${device.id}`, "Rename", name, (text, done) =>
+        change({ RenameDevice: { id: device.id, name: text } }, done)),
+      h("span.spacer"),
+      h("button.danger", {
+        onclick: () => {
+          if (!confirm(`Remove ${name} from My devices?\n\nIt goes back to the available devices; its history is kept, its monitors are removed.`)) return;
+          change({ RemoveDevice: { id: device.id } });
+        },
+      }, "Remove device")),
+    h("span.label", "Location"),
+    h("span.row", locationPicker(device)));
+}
+
+/** What the filter of Available devices looks at (as the TUI). */
+function matchesFilter(node, filter) {
+  const r = node.recognition || {};
+  return [node.id, r.kind, r.product, node.info?.vendor, node.info?.model]
+    .some((s) => s && s.toLowerCase().includes(filter));
+}
+
+function deviceRow(node, name, protocol, selected, onclick) {
+  const kind = node?.recognition?.kind;
+  const offline = !node || node.online === false;
+  return h("tr.row", {
+    class: [selected ? "selected" : "", offline ? "offline" : ""].join(" ").trim() || null,
+    onclick,
+  },
+  h("td", statusDot(node)),
+  h("td.kind", kind && kind !== "unknown" ? kind : "?"),
+  h("td", name),
+  h("td.dim", node?.recognition?.product || PROTOCOL_LABELS[protocol] || protocol));
+}
+
+function renderAvailable(id) {
+  const mine = new Set(state.devices.map((d) => d.id));
+  const filter = state.availableFilter.trim().toLowerCase();
+  const available = [...state.nodes.values()]
+    .filter((n) => !mine.has(n.id))
+    .filter((n) => !filter || matchesFilter(n, filter))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (id) state.selectedAvailable = id;
+  let selected = state.selectedAvailable;
+  if (!selected || !(state.nodes.has(selected) || mine.has(selected))) {
+    selected = available[0]?.id ?? null;
+  }
+  const pick = (to) => () => { location.hash = `#config/available/${encodeURIComponent(to)}`; };
+  const filterField = h("input.filter", {
+    type: "search", id: "available-filter", placeholder: "Filter", value: state.availableFilter,
+    "data-live": true,
+    oninput: () => { state.availableFilter = filterField.value; render(); },
+  });
+  const left = h("div.stack",
+    h("section.panel",
+      h("h2", `Available (${available.length})`, h("span.spacer"), filterField),
+      available.length
+        ? h("table.list", h("tbody", available.map((n) =>
+          deviceRow(n, n.name, n.protocol, n.id === selected, pick(n.id)))))
+        : h("div.empty", filter ? "None match the filter." : "Every device seen is in My devices.")),
+    h("section.panel",
+      h("h2", `My devices (${state.devices.length})`),
+      state.devices.length
+        ? h("table.list", h("tbody", state.devices.map((d) =>
+          deviceRow(state.nodes.get(d.id), displayName(d), d.protocol, d.id === selected, pick(d.id)))))
+        : h("div.empty", "None yet.")));
+  const device = state.devices.find((d) => d.id === selected);
+  const node = selected ? state.nodes.get(selected) : null;
+  const right = device ? renderDetails(device)
+    : node ? renderAvailableDetails(node)
+    : h("section.panel.details", h("div.empty", "Nothing selected."));
+  return [h("div.devices", left, right)];
+}
+
+/** A device not in My devices: its values, and the form to add it. */
+function renderAvailableDetails(node) {
+  if (state.adding?.id !== node.id) {
+    // Suggest the product name: more useful than e.g. a Zigbee address.
+    state.adding = { id: node.id, name: node.recognition?.product || node.name, location: "", typing: false };
+  }
+  const form = state.adding;
+  const name = h("input.name", {
+    type: "text", value: form.name, placeholder: "Name",
+    oninput: () => { form.name = name.value; },
+  });
+  // An existing location from the list, or "New location…" and a name.
+  let place;
+  if (form.typing) {
+    place = h("span.editor",
+      h("input.name", {
+        type: "text", value: form.location, placeholder: "New location", "data-autofocus": true,
+        oninput: (e) => { form.location = e.target.value; },
+        onkeydown: (e) => { if (e.key === "Enter") add(); },
+      }),
+      h("button", {
+        title: "Choose from the list",
+        onclick: () => { form.typing = false; form.location = ""; document.activeElement?.blur(); render(); },
+      }, "List"));
+  } else {
+    place = h("select", {
+      onchange: () => {
+        place.blur();
+        if (place.value === "\u0000new") {
+          form.typing = true;
+          form.location = "";
+          state.form = { key: "adding-location", focused: false };
+        } else {
+          form.location = place.value;
+        }
+        render();
+      },
+    },
+    h("option", { value: "", selected: form.location === "" }, "No location"),
+    sortedLocations().map((l) => h("option", { value: l.name, selected: l.name === form.location }, l.name)),
+    h("option", { value: "\u0000new" }, "New location…"));
+  }
+  const add = () => change({
+    AddDevice: { id: node.id, name: form.name.trim(), location: form.location.trim() || null },
+  }, () => { state.adding = null; });
+  name.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+  const r = node.recognition || {};
+  const kind = !r.kind || r.kind === "unknown" ? "Unknown (not in catalog)" : r.kind;
+  const info = [
+    ["Type", h("span.kind", kind)],
+    ["Status", `last seen ${age(node.last_seen)} ago`],
+  ];
+  if (r.product) info.push(["Product", r.product]);
+  for (const k of ["vendor", "model", "description"]) if (node.info?.[k]) info.push([infoLabel(k), node.info[k]]);
+  if (node.source) info.push(["Source", node.source]);
+  info.push(["Protocol", node.protocol]);
+  info.push(["ID", node.id]);
+  return h("section.panel.details",
+    h("h2", node.name, h("span.dim", "not in My devices")),
+    h("div.add",
+      h("label", "Name", name),
+      h("label", "Location", place),
+      h("button.primary", { onclick: add }, "Add to My devices")),
+    h("div.info", info.map(([label, value]) => [h("span.label", label), h("span", value)])),
+    h("h3", "Values"),
+    renderValues(node));
+}
+
+function renderLocations() {
+  const groups = sortedLocations().map((l) => [l, state.devices.filter((d) => d.location === l.id)]);
+  const none = state.devices.filter((d) => d.location === null || d.location === undefined
+    || !state.locations.some((l) => l.id === d.location));
+  const count = (n) => (n === 1 ? "1 device" : `${n} devices`);
+  const deviceRows = (devices) => {
+    if (!devices.length) return [h("tr.none", h("td", { colSpan: 4 }, "No devices"))];
+    return [...devices]
+      .sort((a, b) => displayName(a).toLowerCase().localeCompare(displayName(b).toLowerCase()))
+      .map((d) => {
+        const node = state.nodes.get(d.id);
+        const kind = node?.recognition?.kind;
+        return h("tr.row", {
+          class: !node || node.online === false ? "offline" : null,
+          onclick: () => { location.hash = `#config/devices/${encodeURIComponent(d.id)}`; },
+        },
+        h("td", statusDot(node), " ", displayName(d)),
+        h("td.kind", kind && kind !== "unknown" ? kind : "?"),
+        h("td.dim", node?.recognition?.product || PROTOCOL_LABELS[d.protocol] || d.protocol),
+        h("td.dim", node ? `${age(node.last_seen)} ago` : "not seen since start"));
+      });
+  };
+  const header = (name, devices, buttons) => h("tr.group",
+    h("td", { colSpan: 4 }, h("div.head",
+      h("span.name", name), h("span.dim", count(devices.length)), h("span.spacer"), buttons)));
+  const rows = [];
+  for (const [l, devices] of groups) {
+    rows.push(header(l.name, devices, [
+      textEditor(`renloc:${l.id}`, "Rename", l.name, (name, done) =>
+        change({ RenameLocation: { id: l.id, new_name: name } }, done)),
+      h("button.danger", {
+        onclick: () => {
+          if (devices.length && !confirm(`Remove the location ${l.name}?\n\nIts ${count(devices.length)} will have no location.`)) return;
+          change({ RemoveLocation: { id: l.id } });
+        },
+      }, "Remove"),
+    ]));
+    rows.push(...deviceRows(devices));
+  }
+  rows.push(header("No location", none, null));
+  rows.push(...deviceRows(none));
+  return [h("section.panel.locations",
+    h("h2", `Locations (${state.locations.length})`, h("span.spacer"),
+      textEditor("addloc", "Add location", "", (name, done) =>
+        change({ AddLocation: { name, device: null } }, done), "Name")),
+    h("table.grouped",
+      h("thead", h("tr", h("th", "Name"), h("th", "Type"), h("th", "Product"), h("th", "Last seen"))),
+      h("tbody", rows)))];
+}
+
+function renderConfig(sub, id) {
+  if (!CONFIG_TABS.some(([key]) => key === sub)) sub = state.ui.configTab || "devices";
+  if (state.ui.configTab !== sub) { state.ui.configTab = sub; saveUi(); }
+  if (sub === "devices" && id) state.selectedDevice = id;
+  const tabs = h("nav.subtabs", CONFIG_TABS.map(([key, label]) =>
+    h("a", { href: `#config/${key}`, class: key === sub ? "active" : null }, label)));
+  const page = sub === "available" ? renderAvailable(id)
+    : sub === "locations" ? renderLocations()
+    : renderDevices();
+  return [tabs, ...page];
+}
+
+// ---- Automations -------------------------------------------------------------
+
+/** How long a trigger that fired stands out (as on the TUI). */
+const TRIGGER_HIGHLIGHT_MS = 5000;
+
+function setTriggerStates(states, live) {
+  for (const s of states) {
+    const seen = state.triggerSeen.get(s.name);
+    if (live && seen && s.count > seen.count) seen.at = Date.now();
+    state.triggerSeen.set(s.name, { count: s.count, at: seen ? seen.at : 0 });
+  }
+  state.triggerStates = states;
+}
+
+function triggerJustFired(name) {
+  const seen = state.triggerSeen.get(name);
+  return !!seen && Date.now() - seen.at < TRIGGER_HIGHLIGHT_MS;
+}
+
+const ruleState = (name) => state.ruleStates.find((s) => s.name === name);
+const triggerState = (name) => state.triggerStates.find((s) => s.name === name);
+const variableValue = (v) => (state.variables.has(v.id) ? state.variables.get(v.id) : v.initial);
+
+/** As the daemon's duration_text: 45s, 3m, 3m 05s, 2h, 2h 05m. */
+function durationText(ms) {
+  const s = Math.floor((Math.max(0, ms) + 999) / 1000);
+  const [h, m, sec] = [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60];
+  const pad = (n) => String(n).padStart(2, "0");
+  if (h === 0 && m === 0) return `${sec}s`;
+  if (h === 0) return sec === 0 ? `${m}m` : `${m}m ${pad(sec)}s`;
+  return m === 0 ? `${h}h` : `${h}h ${pad(m)}m`;
+}
+
+/** A rule or trigger by its short name in its own file, else with its file. */
+function entryLabel(entry, here) {
+  return entry.short && here === entry.file ? entry.short : entry.name;
+}
+
+const variableName = (id) => (id.includes("::") ? id.split("::")[1] : id);
+
+function automationFiles() {
+  const a = state.automations;
+  const names = a.files.map((f) => f.name);
+  for (const name of [...a.rules.map((r) => r.file), ...a.triggers.map((t) => t.file),
+    ...a.variables.map((v) => v.file).filter(Boolean)]) {
+    if (!names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+const fileError = (name) => state.automations.files.find((f) => f.name === name)?.error ?? null;
+
+function fileCounts(file) {
+  const a = state.automations;
+  const plural = (n, one) => (n === 1 ? `1 ${one}` : `${n} ${one}s`);
+  const parts = [];
+  const rules = a.rules.filter((r) => r.file === file).length;
+  const triggers = a.triggers.filter((t) => t.file === file).length;
+  if (rules) parts.push(plural(rules, "rule"));
+  if (triggers) parts.push(plural(triggers, "trigger"));
+  return parts.length ? parts.join(" · ") : "empty";
+}
+
+/** Red for a problem, green for a rule that's on, yellow for a trigger that just fired. */
+function fileColor(file) {
+  const a = state.automations;
+  const statuses = a.rules.filter((r) => r.file === file).map((r) => ruleState(r.name)?.status);
+  const triggers = a.triggers.filter((t) => t.file === file);
+  const failed = triggers.some((t) => { const s = triggerState(t.name); return s && (s.error || s.failed); });
+  if (fileError(file) || failed || statuses.includes("Error")) return "bad";
+  if (statuses.includes("On")) return "ok";
+  if (triggers.some((t) => triggerJustFired(t.name))) return "warn";
+  return null;
+}
+
+const STATUS_DOTS = { On: "●", Off: "○", Waiting: "◌", Error: "✖" };
+const STATUS_CLASSES = { On: "ok", Off: "dim", Waiting: "warn", Error: "bad" };
+
+function ruleDot(status) {
+  return h("span.status." + (STATUS_CLASSES[status] || "dim"), STATUS_DOTS[status] || "·");
+}
+
+function triggerMark(trigger) {
+  const s = triggerState(trigger.name);
+  const cls = s && (s.error || s.failed) ? "bad" : triggerJustFired(trigger.name) ? "warn" : "dim";
+  return h("span.status." + cls, "↯");
+}
+
+/** The current value of a device's key, the device named as in scripts. */
+function deviceValue(spec, key) {
+  const id = deviceId(spec);
+  return id ? state.nodes.get(id)?.properties?.[key]?.value : undefined;
+}
+
+// Whether key is one of the device's values, to compare with what a rule
+// wants: not when its mapper only takes it with others (e.g. transition).
+function isDeviceValue(spec, key) {
+  const specs = state.controls[deviceId(spec)];
+  return specs ? specs.some((s) => s.key === key) : true;
+}
+
+// The ID of a device as written in a script: an ID, "Location/Name" or a
+// name of one device.
+function deviceId(spec) {
+  let id = state.nodes.has(spec) ? spec : null;
+  if (!id) {
+    const wanted = spec.trim().toLowerCase();
+    const label = (d) => {
+      const location = locationName(d.location);
+      return (location ? `${location}/${displayName(d)}` : displayName(d)).toLowerCase();
+    };
+    const byLabel = state.devices.filter((d) => label(d) === wanted);
+    const byName = state.devices.filter((d) => displayName(d).toLowerCase() === wanted);
+    const found = byLabel.length === 1 ? byLabel[0] : byLabel.length === 0 && byName.length === 1 ? byName[0] : null;
+    id = found?.id;
+  }
+  return id;
+}
+
+/** How an input is labelled; a variable names what sets it. */
+function inputLabel(source, here) {
+  if (source === "Clock") return "clock";
+  if (source.Value) return `${source.Value.device} · ${source.Value.key}`;
+  if (source.Rule) {
+    const rule = state.automations.rules.find((r) => r.name === source.Rule);
+    return rule ? entryLabel(rule, here) : source.Rule;
+  }
+  const id = source.Variable;
+  const a = state.automations;
+  const setters = [
+    ...a.rules.filter((r) => (r.sets_on || []).includes(id) || (r.sets_off || []).includes(id)),
+    ...a.triggers.filter((t) => (t.sets || []).includes(id)),
+  ].map((e) => entryLabel(e, here));
+  const label = `variable ${variableName(id)}`;
+  return setters.length ? `${label} ← ${setters.join(", ")}` : label;
+}
+
+function timers(rule) {
+  const list = [];
+  if (rule.delay_on) list.push(`on after ${durationText(rule.delay_on)}`);
+  if (rule.delay_off) list.push(`off after ${durationText(rule.delay_off)}`);
+  if (rule.repeat) list.push(`notify again every ${durationText(rule.repeat)}`);
+  if (rule.resets) list.push("reset by script");
+  return list;
+}
+
+function countdown(s) {
+  if (!s?.until) return null;
+  const left = durationText(s.until - Date.now());
+  return s.status === "On" ? `off in ${left}` : `on in ${left}`;
+}
+
+function kindName(v) {
+  return typeof v === "number" ? "a number" : typeof v === "boolean" ? "true or false" : "a text";
+}
+
+function rangeText(v) {
+  const n = (x) => valueText(x);
+  const has = (x) => x !== null && x !== undefined;
+  if (has(v.min) && has(v.max)) return `from ${n(v.min)} to ${n(v.max)}`;
+  if (has(v.min)) return `at least ${n(v.min)}`;
+  if (has(v.max)) return `at most ${n(v.max)}`;
+  return "";
+}
+
+function typeText(v) {
+  if (v.enumeration) return `${v.enumeration.name} (${v.enumeration.values.join(", ")})`;
+  let text = kindName(v.initial);
+  const range = rangeText(v);
+  if (range) text += ` ${range}`;
+  if (v.step) text += `, in steps of ${valueText(v.step)}`;
+  return text;
+}
+
+function stepped(v, current, up) {
+  if (!v.step || typeof current !== "number") return null;
+  let next = up ? current + v.step : current - v.step;
+  if (v.max !== null && v.max !== undefined) next = Math.min(next, v.max);
+  if (v.min !== null && v.min !== undefined) next = Math.max(next, v.min);
+  // Away from float noise, e.g. 0.30000000000000004.
+  next = Math.round(next * 1e9) / 1e9;
+  return next !== current ? next : null;
+}
+
+function setVariable(v, value) {
+  send({ SetVariable: { name: v.id, value } });
+}
+
+/** The control that sets a variable: a switch, a list, −/+ or a field. */
+function variableEditor(v) {
+  const current = variableValue(v);
+  if (v.enumeration) {
+    const select = h("select", {
+      onchange: () => { select.blur(); setVariable(v, select.value); },
+    }, v.enumeration.values.map((value) => h("option", { value, selected: value === current }, value)));
+    return select;
+  }
+  if (typeof current === "boolean") {
+    return h("button.toggle", {
+      class: current ? "on" : null,
+      title: "Switch it",
+      onclick: () => setVariable(v, !current),
+    }, current ? "true" : "false");
+  }
+  const number = typeof current === "number";
+  // A plain text field, also for numbers: the browser's own up/down
+  // arrows changed the value without sending it. Stepped numbers get
+  // the − and + buttons instead; any number can be typed and sent with
+  // Enter.
+  const field = h("input.value", {
+    type: "text",
+    inputMode: number ? "decimal" : undefined,
+    class: number ? "number" : null,
+    value: valueText(current),
+  });
+  const go = () => {
+    const text = field.value.trim();
+    if (number) {
+      const n = Number(text.replace(",", "."));
+      if (text === "" || Number.isNaN(n)) return toast(`${v.name} needs a number`, true);
+      if (v.min !== null && v.min !== undefined && n < v.min) return toast(`${v.name} is at least ${valueText(v.min)}`, true);
+      if (v.max !== null && v.max !== undefined && n > v.max) return toast(`${v.name} is at most ${valueText(v.max)}`, true);
+      setVariable(v, n);
+    } else {
+      setVariable(v, field.value);
+    }
+    field.blur();
+  };
+  field.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") go();
+    if (e.key === "Escape") { field.value = valueText(current); field.blur(); render(); }
+  });
+  field.addEventListener("blur", () => setTimeout(render, 0));
+  if (!number || !v.step) return h("span.editor", field);
+  const step = (up) => {
+    const next = stepped(v, current, up);
+    return h("button.step", {
+      disabled: next === null,
+      title: up ? `+${valueText(v.step)}` : `−${valueText(v.step)}`,
+      onclick: () => setVariable(v, next),
+    }, up ? "+" : "−");
+  };
+  return h("span.editor", step(false), field, step(true));
+}
+
+function selectAuto(kind, name) {
+  location.hash = `#automations/${kind}/${encodeURIComponent(name)}`;
+}
+
+function selectedAuto() {
+  // The hash: #automations/<kind>/<name>.
+  const [, rest] = location.hash.replace(/^#/, "").split(/\/(.*)/s);
+  if (rest) {
+    const [kind, ...name] = rest.split("/");
+    return { kind, name: decodeURIComponent(name.join("/")) };
+  }
+  const a = state.automations;
+  if (a.rules.length) return { kind: "rule", name: a.rules[0].name };
+  if (a.triggers.length) return { kind: "trigger", name: a.triggers[0].name };
+  return null;
+}
+
+/** The file of the selected entry, for short names and the variables shown first. */
+function selectedFile(sel) {
+  const a = state.automations;
+  if (!sel) return null;
+  if (sel.kind === "file") return sel.name;
+  if (sel.kind === "rule") return a.rules.find((r) => r.name === sel.name)?.file ?? null;
+  if (sel.kind === "trigger") return a.triggers.find((t) => t.name === sel.name)?.file ?? null;
+  if (sel.kind === "variable") return a.variables.find((v) => v.id === sel.name)?.file ?? null;
+  return null;
+}
+
+/** The variable IDs the selected rule or trigger reads or sets. */
+function usedVariables(sel) {
+  const a = state.automations;
+  const entry = sel?.kind === "rule" ? a.rules.find((r) => r.name === sel.name)
+    : sel?.kind === "trigger" ? a.triggers.find((t) => t.name === sel.name) : null;
+  if (!entry) return new Set();
+  const read = entry.inputs.filter((i) => i.source.Variable).map((i) => i.source.Variable);
+  return new Set([...read, ...(entry.sets_on || []), ...(entry.sets_off || []), ...(entry.sets || [])]);
+}
+
+function toggleFold(list, name) {
+  const folded = state.ui[list] || [];
+  state.ui[list] = folded.includes(name) ? folded.filter((n) => n !== name) : [...folded, name];
+  saveUi();
+  render();
+}
+
+function renderProblems() {
+  const a = state.automations;
+  const out = [];
+  if (a.paused) {
+    out.push(h("div.banner.paused",
+      h("span", "⏸ Paused: commands to devices aren't sent"),
+      h("button", { onclick: () => send({ PauseAutomations: { paused: false } }) }, "Resume")));
+  }
+  if (a.error) out.push(h("div.banner.error", `Automations: ${a.error}`));
+  for (const f of a.files.filter((f) => f.error)) {
+    out.push(h("div.banner.error", `${f.name}: ${f.error}`));
+  }
+  for (const f of (a.mappers || []).filter((f) => f.error)) {
+    out.push(h("div.banner.error", `mapper/${f.name}: ${f.error}`));
+  }
+  return out;
+}
+
+function renderRuleList(sel) {
+  const a = state.automations;
+  const folded = state.ui.foldedFiles || [];
+  const rows = [];
+  const isSel = (kind, name) => sel && sel.kind === kind && sel.name === name;
+  for (const file of automationFiles()) {
+    const closed = folded.includes(file);
+    const color = closed ? fileColor(file) : null;
+    rows.push(h("li.file", { class: isSel("file", file) ? "selected" : null },
+      h("button.fold", { title: closed ? "Show its rules" : "Fold them away", onclick: () => toggleFold("foldedFiles", file) }, closed ? "▸" : "▾"),
+      h("a.name", { href: `#automations/file/${encodeURIComponent(file)}` }, file),
+      fileError(file) ? h("span.bad", " ✖") : null,
+      closed ? h("span.dim", `  ${fileCounts(file)}`) : null,
+      color ? h("span.status." + color, " ●") : null));
+    if (closed) continue;
+    for (const r of a.rules.filter((r) => r.file === file)) {
+      rows.push(h("li.entry", { class: isSel("rule", r.name) ? "selected" : null, onclick: () => selectAuto("rule", r.name) },
+        ruleDot(ruleState(r.name)?.status), " ", r.short || r.name));
+    }
+    for (const t of a.triggers.filter((t) => t.file === file)) {
+      const s = triggerState(t.name);
+      rows.push(h("li.entry", { class: isSel("trigger", t.name) ? "selected" : null, onclick: () => selectAuto("trigger", t.name) },
+        triggerMark(t), " ", t.short || t.name,
+        s && s.count ? h("span.dim", ` ${s.count}×`) : null));
+    }
+  }
+  return h("section.panel.rules",
+    h("h2", `Rules (${a.rules.length})`, h("span.spacer"),
+      a.paused
+        ? h("button", { onclick: () => send({ PauseAutomations: { paused: false } }) }, "Resume")
+        : h("button", {
+          title: "Rules keep running, but no commands go to devices (for trying out scripts)",
+          onclick: () => send({ PauseAutomations: { paused: true } }),
+        }, "Pause")),
+    h("ul.tree", rows));
+}
+
+function renderVariables(sel) {
+  const a = state.automations;
+  if (!a.variables.length) return null;
+  const used = usedVariables(sel);
+  // As in the TUI: the global variables, then the selected file's own.
+  // A global variable selected keeps the file chosen before it; with
+  // nothing selected, the first file is in scope.
+  const picked = selectedFile(sel);
+  if (picked) state.scopeFile = picked;
+  const files = automationFiles();
+  if (!files.includes(state.scopeFile)) state.scopeFile = files[0] ?? null;
+  const here = state.scopeFile;
+  const groups = [null, here]
+    .filter((g, i, all) => all.indexOf(g) === i)
+    .filter((g) => a.variables.some((v) => v.file === g));
+  if (!groups.length) return null;
+  const count = a.variables.filter((v) => groups.includes(v.file)).length;
+  const folded = state.ui.foldedGroups || [];
+  const rows = [];
+  for (const group of groups) {
+    const name = group ?? "Global";
+    const closed = folded.includes(name);
+    const count = a.variables.filter((v) => v.file === group).length;
+    rows.push(h("tr.group", h("td", { colSpan: 2 },
+      h("button.fold", { onclick: () => toggleFold("foldedGroups", name) }, closed ? "▸" : "▾"),
+      h("span.name", name),
+      closed ? h("span.dim", `  ${count === 1 ? "1 variable" : `${count} variables`}`) : null)));
+    if (closed) continue;
+    for (const v of a.variables.filter((v) => v.file === group)) {
+      const selected = sel && sel.kind === "variable" && sel.name === v.id;
+      rows.push(h("tr.variable", { class: selected ? "selected" : null },
+        h("td.vname",
+          h("a", { href: `#automations/variable/${encodeURIComponent(v.id)}`, title: v.description || typeText(v) }, v.name),
+          used.has(v.id) ? h("span.warn", { title: "Read or set by the selected rule" }, " ◂") : null),
+        h("td", variableEditor(v))));
+    }
+  }
+  return h("section.panel.variables", h("h2", here ? `Variables · ${here} (${count})` : `Variables (${count})`), h("table.vars", h("tbody", rows)));
+}
+
+function infoRows(rows) {
+  return h("div.info", rows.filter(Boolean).map(([label, value]) => [h("span.label", label), h("span", value)]));
+}
+
+function inputsTable(inputs, values, here) {
+  if (!inputs.length) return null;
+  return h("table.inputs",
+    h("thead", h("tr", h("th", "Input"), h("th", "From"), h("th", "Value"))),
+    h("tbody", inputs.map((input, n) => {
+      const value = values ? values[n] : undefined;
+      const source = input.source;
+      const from = source.Rule
+        ? h("a", { href: `#automations/rule/${encodeURIComponent(source.Rule)}` }, inputLabel(source, here))
+        : source.Variable
+          ? h("a", { href: `#automations/variable/${encodeURIComponent(source.Variable)}` }, inputLabel(source, here))
+          : inputLabel(source, here);
+      return h("tr",
+        h("td", input.name),
+        h("td", from),
+        h("td.value", { class: value === undefined || value === null ? "missing" : null },
+          value === undefined || value === null ? "—" : valueText(value)));
+    })));
+}
+
+/**
+ * A command of a rule or trigger: "Hall/Lamp brightness = 200 (when on,
+ * from the script, sent 21:04)". Hovering over a value worked out by the
+ * script shows its function.
+ */
+function sendRow(send, sent, whenText) {
+  if (send.value !== undefined && send.value !== null) {
+    return ["Sends", h("span", `${send.target} ${send.value}`, h("span.dim", ` (${whenText})`))];
+  }
+  const code = send.code || "(the function couldn't be found in the script)";
+  const value = sent?.value ?? null;
+  const shown = h("span.code-hover", { title: code }, value ?? "(from the script)");
+  let note;
+  if (!sent) note = h("span.dim", ` (${whenText}, from the script, not sent yet)`);
+  else if (!sent.problem) note = h("span.dim", ` (${whenText}, from the script, sent ${when(sent.at)})`);
+  else {
+    note = h("span.dim", ` (${whenText}, from the script, ${when(sent.at)}: `,
+      h(value !== null && sent.problem.startsWith("paused") ? "span.warn" : "span.bad", sent.problem), ")");
+  }
+  return ["Sends", h("span", `${send.target} `, shown, note)];
+}
+
+function renderRuleDetails(rule) {
+  const s = ruleState(rule.name);
+  const here = rule.file;
+  const sets = [];
+  if (rule.sets_on?.length) sets.push(`${rule.sets_on.map(variableName).join(", ")} when on`);
+  if (rule.sets_off?.length) sets.push(`${rule.sets_off.map(variableName).join(", ")} when off`);
+  const values = (list) => list.map(([k, v]) => `${k} = ${valueText(v)}`).join(", ");
+  const controls = (rule.controls || []).map((c) => {
+    const on = c.on || [], off = c.off || [];
+    const parts = [];
+    if (on.length) parts.push(`${values(on)} when on`);
+    if (off.length) parts.push(`${values(off)} when off`);
+    const keys = [...new Set([...on, ...off].map(([k]) => k))].sort();
+    // One key: "Hall/Lamp state: ON when on, OFF when off (now OFF)".
+    const single = keys.length === 1 && on.length <= 1 && off.length <= 1;
+    let text = `${c.device}: ${parts.join("; ")}`;
+    if (single) {
+      text = `${c.device} ${keys[0]}:`;
+      if (on.length) text += ` ${valueText(on[0][1])} when on`;
+      if (off.length) text += `, ${valueText(off[0][1])} when off`;
+    }
+    const now = keys
+      .filter((k) => isDeviceValue(c.device, k) && deviceValue(c.device, k) !== undefined)
+      .map((k) => (single ? "" : `${k} = `) + valueText(deviceValue(c.device, k)));
+    if (now.length) text += ` (now ${now.join(", ")})`;
+    return ["Controls", text];
+  });
+  const rows = [
+    sets.length ? ["Sets", sets.join(" · ")] : null,
+    ...controls,
+    ...(rule.sends_on || []).map((send, n) => sendRow(send, s?.sent_on?.[n], "when on")),
+    ...(rule.sends_off || []).map((send, n) => sendRow(send, s?.sent_off?.[n], "when off")),
+    timers(rule).length ? ["Timers", timers(rule).join(" · ")] : null,
+  ];
+  if (s) {
+    rows.push(["State", h("span",
+      h("span." + STATUS_CLASSES[s.status], s.status.toLowerCase()),
+      h("span.dim", ` since ${when(s.changed)} (${age(s.changed)} ago)`))]);
+    const timer = countdown(s);
+    if (timer) rows.push(["Timer", h("span.warn", timer)]);
+    if (s.next_notice && s.status === "On") {
+      rows.push(["Remind", `again at ${when(s.next_notice)} (in ${durationText(s.next_notice - Date.now())})`]);
+    }
+    if (s.notice && rule.notifies) rows.push(["Notice", h("span.warn", s.notice)]);
+    if (s.error) rows.push(["Error", h("span.bad", s.error)]);
+  } else {
+    rows.push(["State", h("span.dim", "not worked out yet")]);
+  }
+  // Its timer, by hand (as r and c on the TUI).
+  const buttons = [];
+  const short = rule.short || rule.name;
+  if (s?.until) {
+    buttons.push(h("button", {
+      title: "Start the delay over from its full time",
+      onclick: () => send({ RestartTimer: { rule: rule.name } }),
+    }, "Restart delay"));
+    const what = s.status === "On" ? "turns off" : "turns on";
+    buttons.push(h("button", {
+      title: `End the delay now: ${short} ${what} at once`,
+      onclick: () => {
+        if (confirm(`End the delay of ${short}?\n${short} ${what} now.`)) send({ CancelTimer: { rule: rule.name } });
+      },
+    }, "End delay"));
+  } else if (s?.next_notice && s.status === "On") {
+    buttons.push(h("button", { onclick: () => send({ RestartTimer: { rule: rule.name } }) }, "Restart reminder"));
+    buttons.push(h("button", { onclick: () => send({ CancelTimer: { rule: rule.name } }) }, "Stop reminders"));
+  }
+  return h("section.panel.details",
+    h("h2", ruleDot(s?.status), rule.short || rule.name, h("span.dim", rule.file)),
+    rule.description ? h("p.description", rule.description) : null,
+    inputsTable(rule.inputs, s?.inputs, here),
+    infoRows(rows),
+    buttons.length ? h("div.buttons", buttons) : null);
+}
+
+function renderTriggerDetails(trigger) {
+  const s = triggerState(trigger.name);
+  let on = trigger.on.join(", ");
+  if (trigger.filtered) on += ", if its when agrees";
+  const does = [];
+  if (trigger.sets?.length) does.push(`sets ${trigger.sets.map(variableName).join(", ")}`);
+  if (trigger.notifies) does.push("notifies");
+  if (trigger.restarts?.length) {
+    const names = trigger.restarts.map((key) => {
+      const r = state.automations.rules.find((r) => r.name === key);
+      return r ? entryLabel(r, trigger.file) : key;
+    });
+    does.push(`restarts ${names.join(", ")}`);
+  }
+  if (trigger.sends?.length) does.push("sends");
+  const rows = [
+    ["Fires", `on every message or change of ${on}`],
+    ["Does", does.join(" · ") || "–"],
+    ...(trigger.sends || []).map((send, n) => sendRow(send, s?.sent?.[n], "when it fires")),
+  ];
+  if (s) {
+    rows.push(["Fired", s.fired
+      ? `${s.count} time${s.count === 1 ? "" : "s"} since the daemon started, last at ${when(s.fired)} (${age(s.fired)} ago)`
+      : h("span.dim", "not yet")]);
+    if (s.notice) rows.push(["Notice", h("span.warn", s.notice)]);
+    for (const e of [s.error, s.failed].filter(Boolean)) rows.push(["Error", h("span.bad", e)]);
+  }
+  return h("section.panel.details",
+    h("h2", triggerMark(trigger), `Trigger ${trigger.short || trigger.name}`, h("span.dim", trigger.file)),
+    trigger.description ? h("p.description", trigger.description) : null,
+    inputsTable(trigger.inputs, s?.inputs, trigger.file),
+    infoRows(rows));
+}
+
+function renderFileDetails(file) {
+  const a = state.automations;
+  const error = fileError(file);
+  const rows = [
+    ...a.rules.filter((r) => r.file === file).map((r) => {
+      const s = ruleState(r.name);
+      return h("li.entry", { onclick: () => selectAuto("rule", r.name) },
+        ruleDot(s?.status), ` ${r.short}  `,
+        h("span." + (STATUS_CLASSES[s?.status] || "dim"), s ? s.status.toLowerCase() : "–"),
+        s?.error ? h("span.bad", `  ${s.error}`) : null);
+    }),
+    ...a.triggers.filter((t) => t.file === file).map((t) => {
+      const s = triggerState(t.name);
+      return h("li.entry", { onclick: () => selectAuto("trigger", t.name) },
+        triggerMark(t), ` ${t.short}`,
+        s && s.count ? h("span.dim", `  ${s.count}×`) : null,
+        s && (s.error || s.failed) ? h("span.bad", `  ${s.error || s.failed}`) : null);
+    }),
+  ];
+  return h("section.panel.details",
+    h("h2", file, h("span.dim", fileCounts(file))),
+    error ? h("p.bad.description", error) : null,
+    rows.length ? h("ul.tree", rows) : h("div.empty", "Nothing in it yet"));
+}
+
+function renderVariableDetails(v) {
+  const a = state.automations;
+  const reads = (inputs) => inputs.some((i) => i.source.Variable === v.id);
+  const here = v.file;
+  const names = (rules, triggers) => {
+    const list = [...rules.map((r) => entryLabel(r, here)), ...triggers.map((t) => entryLabel(t, here))];
+    return list.length ? list.join(", ") : h("span.dim", "–");
+  };
+  const rows = [
+    ["Value", variableEditor(v)],
+    ["Type", typeText(v)],
+    ["Scope", v.file ? `its file, ${v.file}` : `global (declared in ${v.declared_in})`],
+    ["Initial", valueText(v.initial)],
+    ["Set when", names(
+      a.rules.filter((r) => (r.sets_on || []).includes(v.id) || (r.sets_off || []).includes(v.id)),
+      a.triggers.filter((t) => (t.sets || []).includes(v.id)))],
+    ["Read by", names(a.rules.filter((r) => reads(r.inputs)), a.triggers.filter((t) => reads(t.inputs)))],
+  ];
+  return h("section.panel.details",
+    h("h2", `Variable ${v.name}`),
+    v.description ? h("p.description", v.description) : null,
+    infoRows(rows),
+    h("p.dim.description", "Rules reading it follow at once."));
+}
+
+function renderAutomations() {
+  const a = state.automations;
+  if (!a.rules.length && !a.triggers.length && !a.variables.length) {
+    return [...renderProblems(), h("section.panel", h("div.empty",
+      `No rules yet. Write them in .rhai files in ${a.folder || "scripts/automation"}; `
+      + "examples.rhai there has examples to start from. The daemon picks up changes while it runs."))];
+  }
+  const sel = selectedAuto();
+  let details = null;
+  if (sel?.kind === "rule") {
+    const rule = a.rules.find((r) => r.name === sel.name);
+    if (rule) details = renderRuleDetails(rule);
+  } else if (sel?.kind === "trigger") {
+    const trigger = a.triggers.find((t) => t.name === sel.name);
+    if (trigger) details = renderTriggerDetails(trigger);
+  } else if (sel?.kind === "file") {
+    if (automationFiles().includes(sel.name)) details = renderFileDetails(sel.name);
+  } else if (sel?.kind === "variable") {
+    const v = a.variables.find((v) => v.id === sel.name);
+    if (v) details = renderVariableDetails(v);
+  }
+  details ??= h("section.panel.details", h("div.empty", "Nothing selected (it may have been removed)."));
+  return [...renderProblems(), h("div.automations", renderRuleList(sel), renderVariables(sel), details)];
+}
+
+// ---- Pages -------------------------------------------------------------------
+
+function screen() {
+  const [name, arg, more] = location.hash.replace(/^#/, "").split("/");
+  const decode = (x) => (x ? decodeURIComponent(x) : null);
+  // The old address of My devices.
+  if (name === "devices") return { name: "config", arg: "devices", more: decode(arg) };
+  return { name: name || "home", arg: decode(arg), more: decode(more) };
+}
+
+let renderQueued = false;
+function render() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    draw();
+  });
+}
+
+/** Whether the user is typing in a field or has a list open. */
+function editing() {
+  const active = document.activeElement;
+  if (!active || !active.closest("#main")) return false;
+  if (active.dataset.live !== undefined) return false;
+  return active.tagName === "SELECT"
+    || (active.tagName === "INPUT" && ["text", "number", "password"].includes(active.type));
+}
+
+function draw() {
+  renderStatus();
+  const { name, arg, more } = screen();
+  for (const a of document.querySelectorAll("header nav a")) {
+    a.classList.toggle("active", a.dataset.screen === name);
+  }
+  // Don't redraw under the user's typing or an open list, nor between
+  // pressing and releasing a button (the click would be lost).
+  if (editing() || pointerDown) return;
+  const main = document.getElementById("main");
+  if (!state.synced) {
+    main.replaceChildren(h("div.empty", state.daemon === "disconnected"
+      ? "Waiting for the daemon…" : "Loading…"));
+    return;
+  }
+  const scroll = window.scrollY;
+  // A live field (the filter) keeps its focus and caret over the redraw.
+  const active = document.activeElement;
+  const keep = active?.dataset?.live !== undefined && active.id
+    ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
+  const page = name === "config" ? () => renderConfig(arg, more)
+    : name === "automations" ? renderAutomations
+    : renderHome;
+  main.replaceChildren(...page());
+  window.scrollTo(0, scroll);
+  if (keep) {
+    const field = document.getElementById(keep.id);
+    if (field) { field.focus(); field.setSelectionRange(keep.start, keep.end); }
+  }
+  // A text field just opened.
+  const opened = main.querySelector("[data-autofocus]");
+  if (opened && state.form && !state.form.focused) {
+    state.form.focused = true;
+    opened.focus();
+    opened.select();
+  }
+}
+
+let pointerDown = false;
+document.addEventListener("pointerdown", () => { pointerDown = true; });
+for (const end of ["pointerup", "pointercancel"]) {
+  // After the click it makes has run.
+  document.addEventListener(end, () => { pointerDown = false; setTimeout(render, 0); });
+}
+window.addEventListener("hashchange", render);
+document.addEventListener("click", () => {
+  if (state.filterOpen) { state.filterOpen = false; render(); }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.filterOpen) { state.filterOpen = false; render(); }
+});
+// Ages ("3m ago") and countdowns move on: each second on Automations.
+let ticks = 0;
+setInterval(() => {
+  ticks += 1;
+  if (screen().name === "automations" || ticks % 5 === 0) render();
+}, 1000);
+
+connect();
+render();

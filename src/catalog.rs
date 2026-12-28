@@ -110,7 +110,7 @@ pub struct Recognition {
 }
 
 /// Keys that say whether a device is online; always recorded.
-const AVAILABILITY_KEYS: [&str; 3] = ["availability", "online", "LWT"];
+pub(crate) const AVAILABILITY_KEYS: [&str; 3] = ["availability", "online", "LWT"];
 
 impl Recognition {
     /// Modeled values; empty when the device has no model.

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smarthome · Log in</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+         background: #15181d; color: #d8dde4; font: 15px system-ui, sans-serif; }
+  form { background: #1e232a; border: 1px solid #2f3640; border-radius: 8px;
+         padding: 28px 32px; width: 280px; display: grid; gap: 14px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  input, button { font: inherit; padding: 8px 10px; border-radius: 5px; }
+  input { background: #15181d; color: inherit; border: 1px solid #3a424e; }
+  input:focus { outline: 2px solid #3d8bd9; border-color: transparent; }
+  button { background: #2f6fb0; color: white; border: 0; cursor: pointer; }
+  button:hover { background: #3a80c6; }
+  .failed { color: #ef6b6b; margin: 0; display: none; }
+  .show { display: block; }
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h1>Smarthome</h1>
+  <p class="failed" id="failed">Wrong password.</p>
+  <input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required>
+  <button type="submit">Log in</button>
+</form>
+<script>
+  if (location.search.includes("failed")) document.getElementById("failed").classList.add("show");
+</script>
+</body>
+</html>

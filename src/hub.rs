@@ -12,16 +12,20 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::automation::{
-    self, AutomationFile, FileRules, InputSource, RuleSet, RuleState, RuleStatus, TriggerState,
+    self, AutomationFile, FileRules, InputSource, RuleSet, RuleState, RuleStatus, Sent,
+    TriggerState,
 };
-use crate::battery::{self, BatteryMonitor, ProfileSet};
+use crate::battery::{self, ProfileSet};
 use crate::catalog::Catalog;
 use crate::config::LogConfig;
 use crate::history::{self, History};
 use crate::log::{Level, LogFile};
-use crate::node::{Node, Value};
+use crate::mapper::{self, DeviceView, MapperFile, MapperRef, MapperSet};
+use crate::model::ValueSpec;
+use crate::monitor::{self, Monitor};
+use crate::node::{Node, Protocol, Value};
 use crate::protocol::{
-    Automations, BatteryLevel, BatteryProfiles, Event, HistoryPage, HistoryQuery, Notification,
+    Automations, BatteryProfiles, Event, HistoryPage, HistoryQuery, MonitorState, Notification,
     Reply, Request, Snapshot, SourceState,
 };
 use crate::source::SourceCommand;
@@ -34,18 +38,14 @@ pub const HISTORY_ROWS: usize = 1000;
 pub const MAX_GRAPH_SAMPLES: usize = 20_000;
 /// Longest friendly name accepted.
 pub const MAX_NAME_LEN: usize = 40;
-/// How far (in %) a low battery must rise above its notify level before it
-/// counts as replaced: a new drop then notifies again. Keeps a level that
-/// wobbles around the notify level from notifying over and over.
-pub const BATTERY_RECOVERY: f64 = 5.0;
 /// Where the automations' variables are kept, next to the config.
 pub const VARIABLES_FILE: &str = "variables.toml";
 /// Where the rules' and triggers' states are kept across restarts.
 pub const STATE_FILE: &str = "automation_state.toml";
 /// The automations folder, next to the config: every `.rhai` file in it.
 pub const AUTOMATIONS_DIR: &str = "scripts/automation";
-/// Where automations were kept before the folder; no longer read.
-const OLD_AUTOMATIONS_FILE: &str = "automations.rhai";
+/// The mapper scripts, which turn device commands into MQTT messages.
+pub const MAPPERS_DIR: &str = "scripts/mapper";
 /// Most passes over the rules for one change, when rules set variables that
 /// rules read.
 const MAX_VARIABLE_ROUNDS: usize = 10;
@@ -58,22 +58,139 @@ fn automation_source(cause: Option<&String>) -> String {
     }
 }
 
-/// The commands of one rule or trigger that turned or fired: the commands,
-/// the device behind it, and its name.
+/// The commands of one rule or trigger that turned or fired: the commands
+/// (with their place in its `sends` list), the device behind it, and which
+/// one it is.
 type Outgoing = (
-    Vec<Result<automation::Outgoing, String>>,
+    Vec<(Option<usize>, Result<automation::Outgoing, String>)>,
     Option<String>,
-    String,
+    Sender,
 );
 
-/// A device value as JSON; whole numbers as integers (254, not 254.0).
-fn json_value(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Number(n) if n.fract() == 0.0 && n.abs() < 1e15 => (*n as i64).into(),
-        Value::Number(n) => (*n).into(),
-        Value::Bool(b) => (*b).into(),
-        Value::Text(t) => t.clone().into(),
-        Value::Null => serde_json::Value::Null,
+/// Who sends commands: a rule turning on (`true`) or off, or a trigger.
+#[derive(Debug, Clone)]
+enum Sender {
+    Rule(String, bool),
+    Trigger(String),
+}
+
+impl Sender {
+    fn name(&self) -> &str {
+        match self {
+            Sender::Rule(name, _) | Sender::Trigger(name) => name,
+        }
+    }
+}
+
+/// A device's model, for choosing its mapper: as it reported it (e.g.
+/// `shellydimmer2`), else its catalog entry's.
+fn node_model(node: &Node) -> Option<&str> {
+    node.info
+        .get("model")
+        .map(String::as_str)
+        .or_else(|| node.recognition.model.as_ref().map(|m| m.model.as_str()))
+}
+
+/// What a mapper sees of a device. Its prefix is the topic its messages
+/// are under: a Zigbee2MQTT device's own topic (as it reported on, else its
+/// availability topic's, else the one in Zigbee2MQTT's device list, so it
+/// can be controlled before it has said anything), a Shelly's learned prefix
+/// (or `shellies/<name>`), else what its topics have in common.
+fn device_view(node: &Node) -> DeviceView {
+    let topics: Vec<String> = node.topics.iter().cloned().collect();
+    let usable: Vec<&String> = topics
+        .iter()
+        .filter(|t| !t.ends_with("/availability"))
+        .collect();
+    let gen1 = format!("shellies/{}", node.name);
+    let prefix = match node.protocol {
+        Protocol::Zigbee2mqtt => usable
+            .first()
+            .map(|t| t.to_string())
+            .or_else(|| {
+                topics
+                    .iter()
+                    .find_map(|t| t.strip_suffix("/availability").map(str::to_string))
+            })
+            .or_else(|| node.info.get("topic").cloned()),
+        Protocol::Shelly => node
+            .info
+            .get("topic_prefix")
+            .cloned()
+            .or_else(|| {
+                topics
+                    .iter()
+                    .any(|t| t.starts_with(&format!("{gen1}/")))
+                    .then_some(gen1)
+            })
+            // Gen2+: what comes before its own topics' endings.
+            .or_else(|| {
+                topics.iter().find_map(|t| {
+                    ["/events/rpc", "/status/", "/online"]
+                        .iter()
+                        .find_map(|end| t.find(end).map(|i| t[..i].to_string()))
+                })
+            }),
+        _ => None,
+    }
+    .unwrap_or_else(|| common_prefix(&usable));
+    DeviceView {
+        id: node.id.clone(),
+        name: node.name.clone(),
+        protocol: node.protocol.name().to_string(),
+        model: node_model(node).map(str::to_string),
+        vendor: node.info.get("vendor").cloned(),
+        prefix,
+        topics,
+        values: node
+            .properties
+            .iter()
+            .map(|(k, p)| (k.clone(), p.value.clone()))
+            .collect(),
+    }
+}
+
+/// The topic levels all `topics` start with; for a single topic, all but
+/// its last level.
+fn common_prefix(topics: &[&String]) -> String {
+    let Some(first) = topics.first() else {
+        return String::new();
+    };
+    let mut levels: Vec<&str> = first.split('/').collect();
+    if topics.len() == 1 {
+        levels.pop();
+    }
+    for topic in &topics[1..] {
+        let other: Vec<&str> = topic.split('/').collect();
+        let same = levels
+            .iter()
+            .zip(&other)
+            .take_while(|(a, b)| a == b)
+            .count();
+        levels.truncate(same);
+    }
+    levels.join("/")
+}
+
+/// A value that can be set but isn't in the catalog: typed by its value now.
+fn spec_for(key: &str, value: &Value) -> ValueSpec {
+    let ty = match value {
+        Value::Bool(_) => crate::model::ValueType::Bool,
+        Value::Number(_) => crate::model::ValueType::Number,
+        _ => crate::model::ValueType::Text,
+    };
+    ValueSpec {
+        key: key.to_string(),
+        ty,
+        description: None,
+        access: crate::model::Access::ReadWrite,
+        unit: None,
+        min: None,
+        max: None,
+        values: None,
+        true_value: None,
+        false_value: None,
+        history: true,
     }
 }
 
@@ -96,25 +213,32 @@ const MAX_NOTIFICATIONS: usize = 100;
 pub const SNOOZE_MS: i64 = 3_600_000;
 
 pub struct Hub {
+    /// The frontend of the request being handled, e.g. "TUI pts/5".
+    frontend: Option<String>,
     sources: Vec<SourceState>,
     nodes: BTreeMap<String, Node>,
     devices: Vec<SavedDevice>,
     locations: Vec<Location>,
-    batteries: Vec<BatteryMonitor>,
+    monitors: Vec<Monitor>,
     profiles: BatteryProfiles,
     /// The profiles, ready to work out levels.
     profile_set: ProfileSet,
-    /// The current level of each battery monitor, as last sent.
-    levels: Vec<BatteryLevel>,
-    /// The battery monitor is on (`[batteries] enabled`); when off, no
-    /// levels are worked out and nothing is notified.
-    batteries_enabled: bool,
+    /// What each monitor measures, as last sent.
+    states: Vec<MonitorState>,
+    /// Monitors are on (`[monitors] enabled`); when off, nothing is worked
+    /// out and nothing is notified.
+    monitors_enabled: bool,
     /// Notifications for the user, oldest first.
     notifications: Vec<Notification>,
     last_notification: u64,
-    /// Battery monitors (device ID, key) that are low, with the notification
-    /// raised for it (which may have been dismissed since).
-    low_batteries: BTreeMap<(String, String), u64>,
+    /// Monitors (device ID, key) whose condition holds, with the
+    /// notification raised for it (which may have been dismissed since).
+    triggered: BTreeMap<(String, String), u64>,
+    /// Monitors (device ID, key) whose value has been silent too long, with
+    /// the notification raised for it.
+    silent: BTreeMap<(String, String), u64>,
+    /// When the hub started (unix ms): silence is counted from no earlier.
+    started_at: i64,
     /// The profiles file and its modification time when last read.
     profiles_file: Option<(PathBuf, Option<SystemTime>)>,
     automations: Automations,
@@ -152,6 +276,15 @@ pub struct Hub {
     clock_offset: i64,
     /// Where home is (latitude, longitude), for the sun in `clock()`.
     home: Option<(f64, f64)>,
+    /// The mappers in use (the starter ones until a folder is watched)...
+    mappers: MapperSet,
+    /// ...their folder, and its files by name.
+    mappers_dir: Option<PathBuf>,
+    mapper_files: BTreeMap<String, LoadedMapper>,
+    /// The mapper files' mistakes as last logged ("file: error").
+    mapper_errors: Vec<String>,
+    /// The values of each device that can be set, as last sent.
+    controls: BTreeMap<String, Vec<ValueSpec>>,
     /// The automations folder...
     automations_dir: Option<PathBuf>,
     /// ...and its files, by name.
@@ -187,18 +320,19 @@ impl Hub {
         history: Option<History>,
     ) -> Self {
         let mut hub = Self {
+            frontend: None,
             sources,
             nodes: BTreeMap::new(),
             devices: saved.devices,
             locations: saved.locations,
-            batteries: saved.batteries,
+            monitors: saved.monitors,
             profiles: BatteryProfiles::default(),
             profile_set: ProfileSet::none(),
-            levels: Vec::new(),
-            batteries_enabled: true,
+            states: Vec::new(),
+            monitors_enabled: true,
             notifications: Vec::new(),
             last_notification: 0,
-            low_batteries: BTreeMap::new(),
+            triggered: BTreeMap::new(),
             profiles_file: None,
             automations: Automations::default(),
             rule_set: RuleSet::none(),
@@ -215,7 +349,14 @@ impl Hub {
             variable_causes: BTreeMap::new(),
             reported: None,
             clock_offset: 0,
+            silent: BTreeMap::new(),
+            started_at: history::now_ms(),
             home: None,
+            mappers: MapperSet::starter(),
+            mappers_dir: None,
+            mapper_files: BTreeMap::new(),
+            mapper_errors: Vec::new(),
+            controls: BTreeMap::new(),
             automations_dir: None,
             automation_files: BTreeMap::new(),
             variables: Vec::new(),
@@ -232,7 +373,7 @@ impl Hub {
             seq: 0,
             events: Vec::new(),
         };
-        hub.levels = hub.compute_levels();
+        hub.states = hub.compute_states();
         hub
     }
 
@@ -244,8 +385,8 @@ impl Hub {
         &self.devices
     }
 
-    pub fn batteries(&self) -> &[BatteryMonitor] {
-        &self.batteries
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
     }
 
     pub fn locations(&self) -> &[Location] {
@@ -280,56 +421,97 @@ impl Hub {
 
     /// Sends an automation's command (`who` names the rule or trigger),
     /// logging it; while paused it is only logged.
+    /// Sends a command of rule or trigger `who`; what became of it.
     fn send_command(
         &mut self,
         out: Result<automation::Outgoing, String>,
         cause: Option<&String>,
         who: &str,
-    ) {
+    ) -> Sent {
         let source = automation_source(cause);
+        let at = self.rule_clock();
         let out = match out {
             Ok(out) => out,
             Err(e) => {
                 self.log(Level::Error, &source, format!("{who}: {e}"), false);
-                return;
+                return Sent {
+                    at,
+                    value: None,
+                    problem: Some(e),
+                };
             }
         };
+        let value = Some(out.value_text());
         if self.automations.paused {
             let text = format!("{who}: paused, didn't send {}", out.label());
             self.log(Level::Info, &source, text, false);
-            return;
+            return Sent {
+                at,
+                value,
+                problem: Some("paused, not sent".into()),
+            };
         }
         match self.command_for(&out) {
-            Ok(command) => {
-                self.outbox.push(command);
+            Ok(commands) => {
+                self.outbox.extend(commands);
                 self.log(
                     Level::Debug,
                     &source,
                     format!("{who} sent {}", out.label()),
                     false,
                 );
+                Sent {
+                    at,
+                    value,
+                    problem: None,
+                }
             }
             Err(e) => {
                 self.log(Level::Error, &source, format!("{who}: {e}"), false);
+                Sent {
+                    at,
+                    value,
+                    problem: Some(e),
+                }
             }
         }
     }
 
-    /// Sends the commands of rules or triggers: (commands, cause, who).
+    /// Sends the commands of rules or triggers: (commands, cause, who), and
+    /// notes in their states what became of those in their `sends` lists.
     fn send_all(&mut self, outgoing: Vec<Outgoing>) {
         for (commands, cause, who) in outgoing {
-            for command in commands {
-                self.send_command(command, cause.as_ref(), &who);
+            for (n, command) in commands {
+                let sent = self.send_command(command, cause.as_ref(), who.name());
+                let Some(n) = n else { continue };
+                let list = match &who {
+                    Sender::Rule(name, on) => self
+                        .rule_states
+                        .iter_mut()
+                        .find(|s| s.name == *name)
+                        .map(|s| if *on { &mut s.sent_on } else { &mut s.sent_off }),
+                    Sender::Trigger(name) => self
+                        .trigger_states
+                        .iter_mut()
+                        .find(|s| s.name == *name)
+                        .map(|s| &mut s.sent),
+                };
+                if let Some(slot) = list.and_then(|l| l.get_mut(n)) {
+                    *slot = Some(sent);
+                }
             }
         }
     }
 
-    /// The source command for an automation's command.
-    fn command_for(&self, out: &automation::Outgoing) -> Result<(usize, SourceCommand), String> {
+    /// The source commands for an automation's command.
+    fn command_for(
+        &self,
+        out: &automation::Outgoing,
+    ) -> Result<Vec<(usize, SourceCommand)>, String> {
         match out {
-            automation::Outgoing::Device { device, key, value } => {
+            automation::Outgoing::Device { device, values } => {
                 let id = self.resolve_device(device)?;
-                self.device_command(&id, key, value)
+                self.device_command(&id, values)
             }
             automation::Outgoing::Publish { topic, payload } => {
                 let source = self
@@ -337,77 +519,264 @@ impl Hub {
                     .iter()
                     .position(|s| s.kind == "mqtt")
                     .ok_or("There is no MQTT source to publish with")?;
-                Ok((
+                Ok(vec![(
                     source,
                     SourceCommand::Publish {
                         topic: topic.clone(),
                         payload: payload.clone().into_bytes(),
                     },
-                ))
+                )])
             }
         }
     }
 
-    /// The command setting `key` of device `id` to `value`: for a
-    /// Zigbee2MQTT device, `{"key": value}` to its `/set` topic.
+    /// The messages setting `values` of device `id` together, made by the
+    /// device's mapper (see `scripts/mapper`).
     fn device_command(
         &self,
         id: &str,
-        key: &str,
-        value: &Value,
-    ) -> Result<(usize, SourceCommand), String> {
+        values: &[(String, Value)],
+    ) -> Result<Vec<(usize, SourceCommand)>, String> {
         let label = self.device_label(id);
         let node = self
             .nodes
             .get(id)
             .ok_or_else(|| format!("{label} hasn't been seen yet"))?;
-        if node.protocol != crate::node::Protocol::Zigbee2mqtt {
+        let mapper = self.mapper_for(node).ok_or_else(|| {
+            format!(
+                "{label} can't be controlled: no mapper in {MAPPERS_DIR} is for {} devices{}; \
+                 write one, or use publish(topic, payload)",
+                node.protocol.name(),
+                node_model(node).map_or(String::new(), |m| format!(" of model {m}"))
+            )
+        })?;
+        let options = self.mappers.options(mapper);
+        if values.iter().all(|(k, _)| options.contains(k)) {
+            let keys: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).collect();
             return Err(format!(
-                "{label} isn't a Zigbee2MQTT device; use publish(topic, payload) for it"
+                "{} of {label} can only be given together with a value to set",
+                keys.join(", ")
             ));
         }
-        if let Some(spec) = node.recognition.model.as_ref().and_then(|m| m.value(key))
-            && !spec.access.writable()
-        {
-            return Err(format!(
-                "{key} of {label} can't be set (the catalog says read only)"
-            ));
+        for (key, _) in values.iter().filter(|(k, _)| !options.contains(k)) {
+            let spec = node.recognition.model.as_ref().and_then(|m| m.value(key));
+            match self.mappers.keys(mapper) {
+                Some(keys) if !keys.iter().any(|k| k == key) => {
+                    return Err(format!(
+                        "{key} of {label} can't be set (its mapper, {}, sets {}{})",
+                        self.mappers.label(mapper),
+                        keys.join(", "),
+                        if options.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", with {}", options.join(", "))
+                        }
+                    ));
+                }
+                None if spec.is_some_and(|s| !s.access.writable()) => {
+                    return Err(format!(
+                        "{key} of {label} can't be set (the catalog says read only)"
+                    ));
+                }
+                _ => {}
+            }
         }
-        // The topic the device's values come from, plus /set.
-        let base = node
-            .properties
-            .get(key)
-            .map(|p| p.topic.clone())
-            .filter(|t| !t.is_empty() && !t.ends_with("/availability"))
-            .or_else(|| {
-                node.topics
-                    .iter()
-                    .find(|t| !t.ends_with("/availability"))
-                    .cloned()
-            })
-            .ok_or_else(|| format!("{label} hasn't reported on a topic yet"))?;
+        let view = device_view(node);
+        if view.prefix.is_empty() {
+            return Err(format!("{label} hasn't reported on a topic yet"));
+        }
+        let messages = self
+            .mappers
+            .command(mapper, &view, values)
+            .map_err(|e| format!("{label} {}: {e}", automation::values_text(values)))?;
         let source = self
             .sources
             .iter()
             .position(|s| s.name == node.source)
             .unwrap_or(0);
-        let mut payload = serde_json::Map::new();
-        payload.insert(key.to_string(), json_value(value));
-        Ok((
-            source,
-            SourceCommand::Publish {
-                topic: format!("{base}/set"),
-                payload: serde_json::Value::Object(payload).to_string().into_bytes(),
-            },
-        ))
+        Ok(messages
+            .into_iter()
+            .map(|m| {
+                (
+                    source,
+                    SourceCommand::Publish {
+                        topic: m.topic,
+                        payload: m.payload.into_bytes(),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// The mapper of a device, if one is for it.
+    fn mapper_for(&self, node: &Node) -> Option<MapperRef> {
+        self.mappers.find(node.protocol.name(), node_model(node))
+    }
+
+    /// The values of each device that can be set: those its mapper lists
+    /// (that the device has or its catalog entry knows), or else those the
+    /// catalog marks writable. Devices without a mapper have none.
+    fn controls_map(&self) -> BTreeMap<String, Vec<ValueSpec>> {
+        let mut map = BTreeMap::new();
+        for node in self.nodes.values() {
+            let Some(mapper) = self.mapper_for(node) else {
+                continue;
+            };
+            let model = node.recognition.model.as_ref();
+            let specs: Vec<ValueSpec> = match self.mappers.keys(mapper) {
+                Some(keys) => keys
+                    .iter()
+                    .filter_map(|key| {
+                        let mut spec = match model.and_then(|m| m.value(key)) {
+                            Some(spec) => spec.clone(),
+                            None => spec_for(key, &node.properties.get(key)?.value),
+                        };
+                        spec.access = crate::model::Access::ReadWrite;
+                        Some(spec)
+                    })
+                    .collect(),
+                None => model
+                    .map(|m| {
+                        m.values
+                            .iter()
+                            .filter(|v| v.access.writable())
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            if !specs.is_empty() {
+                map.insert(node.id.clone(), specs);
+            }
+        }
+        map
+    }
+
+    /// Tells the frontends when the values that can be set changed.
+    fn update_controls(&mut self) {
+        let controls = self.controls_map();
+        if controls != self.controls {
+            self.controls = controls.clone();
+            self.emit(Event::Controls(controls));
+        }
+    }
+
+    /// Starts watching the mapper folder (`scripts/mapper` in `dir`); a
+    /// missing folder is created with the starter mappers.
+    pub fn watch_mappers(&mut self, dir: &Path) {
+        let folder = dir.join(MAPPERS_DIR);
+        if !folder.exists() {
+            let made = std::fs::create_dir_all(&folder).and_then(|()| {
+                mapper::STARTER_MAPPERS
+                    .iter()
+                    .try_for_each(|(name, text)| std::fs::write(folder.join(name), text))
+            });
+            if let Err(e) = made {
+                eprintln!("Can't create {}: {e}", folder.display());
+            }
+        }
+        self.mappers_dir = Some(folder);
+        self.reload_mappers(true);
+    }
+
+    /// Reads the mapper files again if any changed (or `force`). A file
+    /// with a mistake keeps its last good version.
+    fn reload_mappers(&mut self, force: bool) {
+        let Some(folder) = &self.mappers_dir else {
+            return;
+        };
+        let listed: BTreeMap<String, (PathBuf, Option<SystemTime>)> =
+            match std::fs::read_dir(folder) {
+                Ok(entries) => entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "rhai") && p.is_file())
+                    .map(|p| {
+                        let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                        let name = p
+                            .file_name()
+                            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                        (name, (p, modified))
+                    })
+                    .collect(),
+                Err(_) => BTreeMap::new(),
+            };
+        let same = listed.len() == self.mapper_files.len()
+            && listed.iter().all(|(name, (_, modified))| {
+                self.mapper_files
+                    .get(name)
+                    .is_some_and(|f| f.modified == *modified)
+            });
+        if same && !force {
+            return;
+        }
+        let mut files = BTreeMap::new();
+        for (name, (path, modified)) in listed {
+            let before = self.mapper_files.remove(&name);
+            let file = match before {
+                Some(f) if f.modified == modified && !force => f,
+                before => {
+                    let good = before.and_then(|f| f.good);
+                    match MapperFile::load(&path) {
+                        Ok(m) => LoadedMapper {
+                            modified,
+                            good: Some(Arc::new(m)),
+                            error: None,
+                        },
+                        Err(e) => LoadedMapper {
+                            modified,
+                            good,
+                            error: Some(e),
+                        },
+                    }
+                }
+            };
+            files.insert(name, file);
+        }
+        self.mapper_files = files;
+        self.mappers = MapperSet::new(
+            self.mapper_files
+                .values()
+                .filter_map(|f| f.good.clone())
+                .collect(),
+        );
+        self.automations.mappers = self
+            .mapper_files
+            .iter()
+            .map(|(name, f)| AutomationFile {
+                name: name.clone(),
+                error: f.error.as_ref().map(|e| match &f.good {
+                    Some(_) => format!("{e} (its last good version is used)"),
+                    None => e.clone(),
+                }),
+            })
+            .collect();
+        let errors: Vec<String> = self
+            .automations
+            .mappers
+            .iter()
+            .filter_map(|f| Some(format!("{}: {}", f.name, f.error.as_ref()?)))
+            .collect();
+        let new: Vec<String> = errors
+            .iter()
+            .filter(|e| !self.mapper_errors.contains(e))
+            .cloned()
+            .collect();
+        for e in new {
+            self.log(Level::Error, "Mappers", e, false);
+        }
+        self.mapper_errors = errors;
+        self.emit(Event::Automations(self.automations.clone()));
+        self.update_controls();
     }
 
     /// Sets a device's value by hand (from the TUI), paused or not.
     fn set_device_value(&mut self, id: &str, key: &str, value: Value) -> Result<String, String> {
-        let command = self.device_command(id, key, &value)?;
-        self.outbox.push(command);
+        let commands = self.device_command(id, &[(key.to_string(), value.clone())])?;
+        self.outbox.extend(commands);
         let text = format!("{} {key} = {value}, set by hand", self.device_label(id));
-        self.log(Level::Debug, "My devices", text, false);
+        let source = self.by_hand("My devices");
+        self.log(Level::Debug, &source, text, false);
         Ok(format!("Sent {key} = {value} to {}", self.device_label(id)))
     }
 
@@ -523,7 +892,8 @@ impl Hub {
         } else {
             "Automations resumed: commands to devices are sent again"
         };
-        self.log(Level::Info, "Automations", text.into(), false);
+        let source = self.by_hand("Automations");
+        self.log(Level::Info, &source, text.into(), false);
         Ok(text.into())
     }
 
@@ -652,6 +1022,10 @@ impl Hub {
         }
         self.reload_profiles(false);
         self.reload_automations(false);
+        self.reload_mappers(false);
+        if self.check_silence() {
+            self.update_levels();
+        }
         // Delays and repeats run out with time.
         if !self.rule_set.is_empty() {
             self.update_rules(false);
@@ -687,21 +1061,12 @@ impl Hub {
     }
 
     /// Reads the battery profiles from `path`, and again whenever it changes.
-    /// A missing file is made from the old `battery_profiles.toml` next to it
-    /// if there is one, else with some common profiles.
+    /// A missing file is made with some common profiles.
     pub fn watch_profiles(&mut self, path: &Path) {
-        if !path.exists() {
-            let old = path.with_extension("toml");
-            let text = match std::fs::read_to_string(&old) {
-                Ok(text) => battery::convert_toml(&text).unwrap_or_else(|e| {
-                    eprintln!("Can't convert {}: {e}", old.display());
-                    battery::STARTER_PROFILES.to_string()
-                }),
-                Err(_) => battery::STARTER_PROFILES.to_string(),
-            };
-            if let Err(e) = std::fs::write(path, text) {
-                eprintln!("Can't create {}: {e}", path.display());
-            }
+        if !path.exists()
+            && let Err(e) = std::fs::write(path, battery::STARTER_PROFILES)
+        {
+            eprintln!("Can't create {}: {e}", path.display());
         }
         self.profiles.file = Some(path.display().to_string());
         self.profiles_file = Some((path.to_path_buf(), None));
@@ -755,14 +1120,6 @@ impl Hub {
                 eprintln!("Can't create {}: {e}", folder.display());
             }
         }
-        let old = dir.join(OLD_AUTOMATIONS_FILE);
-        self.automations.notice = old.exists().then(|| {
-            format!(
-                "{} is no longer read: move it into {}",
-                old.display(),
-                folder.display()
-            )
-        });
         self.automations.folder = Some(folder.display().to_string());
         self.automations_dir = Some(folder);
         let variables = dir.join(VARIABLES_FILE);
@@ -823,6 +1180,13 @@ impl Hub {
                 let mut node = Node::new(device.id.clone(), device.name.clone(), device.protocol);
                 node.source = device.source.clone();
                 node.last_seen = 0;
+                // Recognized by the vendor and model it last reported.
+                for (key, value) in [("vendor", &device.vendor), ("model", &device.model)] {
+                    if let Some(value) = value {
+                        node.info.insert(key.to_string(), value.clone());
+                    }
+                }
+                self.catalog.update(&mut node);
                 node
             });
             // A value the device reported since start is newer.
@@ -836,6 +1200,7 @@ impl Hub {
                     value: sample.value,
                     topic: String::new(),
                     updated_at: sample.ts,
+                    restored: true,
                 },
             );
         }
@@ -975,7 +1340,6 @@ impl Hub {
         self.automations.rules = set.infos();
         self.automations.triggers = set.trigger_infos();
         self.automations.variables = set.variables().to_vec();
-        self.adopt_old_names();
         // Variables keep their value (or the saved one) if it still fits.
         let variables: Vec<(String, Value)> = set
             .variables()
@@ -1031,7 +1395,8 @@ impl Hub {
         // Set by hand: no device behind it.
         let id = info.id.clone();
         self.variable_causes.remove(&id);
-        self.log(Level::Debug, "Automations screen", entry, false);
+        let source = self.by_hand("Automations screen");
+        self.log(Level::Debug, &source, entry, false);
         self.variables_changed();
         self.update_rules(false);
         Ok(message)
@@ -1257,7 +1622,7 @@ impl Hub {
                 outgoing.push((
                     self.rule_set.rule_commands(i, on, &values),
                     causes.get(&key).cloned(),
-                    info.name.clone(),
+                    Sender::Rule(info.name.clone(), on),
                 ));
                 let names = if on { &info.sets_on } else { &info.sets_off };
                 for (n, var) in names.iter().enumerate() {
@@ -1331,6 +1696,9 @@ impl Hub {
                 next_notice: before.and_then(|b| b.next_notice),
                 error,
                 notice,
+                // Kept while the rule has as many commands.
+                sent_on: kept_sent(before.map(|b| &b.sent_on), info.sends_on.len()),
+                sent_off: kept_sent(before.map(|b| &b.sent_off), info.sends_off.len()),
             });
         }
         let states: Vec<RuleState> = states.into_iter().flatten().collect();
@@ -1443,7 +1811,9 @@ impl Hub {
                 error: None,
                 failed: None,
                 notice: None,
+                sent: Vec::new(),
             });
+            state.sent = kept_sent(Some(&state.sent), info.sends.len());
             if let Some(e) = &error
                 && state.error.as_ref() != Some(e)
             {
@@ -1493,7 +1863,7 @@ impl Hub {
                         outgoing.push((
                             self.rule_set.trigger_commands(i, &inputs, &old),
                             cause.clone(),
-                            info.name.clone(),
+                            Sender::Trigger(info.name.clone()),
                         ));
                     }
                     Err(e) => {
@@ -1504,12 +1874,12 @@ impl Hub {
             }
             states.push(state);
         }
-        if self.trigger_states != states {
-            self.trigger_states = states;
-            self.emit(Event::TriggerStates(self.trigger_states.clone()));
-        }
+        let old = std::mem::replace(&mut self.trigger_states, states);
         self.log_all(entries);
         self.send_all(outgoing);
+        if self.trigger_states != old {
+            self.emit(Event::TriggerStates(self.trigger_states.clone()));
+        }
         // Their notifications: one for each firing.
         if !notices.is_empty() {
             for (text, cause, level) in notices {
@@ -1663,48 +2033,6 @@ impl Hub {
         }
     }
 
-    /// States kept under a rule's or trigger's name from before names were
-    /// per file (`Light`, now `yttergang_lys/Light`) go on under its key,
-    /// when only one file has that name.
-    fn adopt_old_names(&mut self) {
-        fn adopt<'a>(
-            names: &mut [&mut String],
-            infos: impl Iterator<Item = (&'a String, &'a String)> + Clone,
-        ) {
-            let keys: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-            for name in names.iter_mut() {
-                if infos.clone().any(|(key, _)| key == &**name) {
-                    continue;
-                }
-                let found: Vec<&String> = infos
-                    .clone()
-                    .filter(|(_, short)| short == &&**name)
-                    .map(|(key, _)| key)
-                    .collect();
-                if let [key] = found.as_slice()
-                    && !keys.contains(key)
-                {
-                    **name = (*key).clone();
-                }
-            }
-        }
-        let rules = self.automations.rules.iter().map(|r| (&r.name, &r.short));
-        let mut names: Vec<&mut String> =
-            self.rule_states.iter_mut().map(|s| &mut s.name).collect();
-        adopt(&mut names, rules);
-        let triggers = self
-            .automations
-            .triggers
-            .iter()
-            .map(|t| (&t.name, &t.short));
-        let mut names: Vec<&mut String> = self
-            .trigger_states
-            .iter_mut()
-            .map(|s| &mut s.name)
-            .collect();
-        adopt(&mut names, triggers);
-    }
-
     /// Starts a rule's running delay over (`cancel`: ends it now, so the
     /// rule follows its condition at once). Without a delay running, starts
     /// its reminder over (`cancel`: no more reminders until it turns off).
@@ -1728,6 +2056,14 @@ impl Hub {
             } else {
                 now
             };
+            // Logged before what it causes (e.g. the rule turning off).
+            let entry = if cancel {
+                format!("{}: delay ended by hand", info.name)
+            } else {
+                format!("{}: delay restarted by hand", info.name)
+            };
+            let source = self.by_hand("Automations screen");
+            self.log(Level::Info, &source, entry, false);
             self.update_rules(true);
             return Ok(if cancel {
                 format!("Ended the delay of {}", info.name)
@@ -1748,6 +2084,8 @@ impl Hub {
         } else {
             return Err(format!("{} has no timer running", info.name));
         };
+        let source = self.by_hand("Automations screen");
+        self.log(Level::Info, &source, format!("{message}, by hand"), false);
         self.sync_next_notices();
         Ok(message)
     }
@@ -1862,117 +2200,269 @@ impl Hub {
         }
     }
 
-    pub fn battery_levels(&self) -> &[BatteryLevel] {
-        &self.levels
+    pub fn monitor_states(&self) -> &[MonitorState] {
+        &self.states
     }
 
     /// Turns the battery monitor on or off (from the config).
-    pub fn use_batteries(&mut self, enabled: bool) {
-        self.batteries_enabled = enabled;
+    pub fn use_monitors(&mut self, enabled: bool) {
+        self.monitors_enabled = enabled;
         self.update_levels();
     }
 
-    /// The level of each battery monitor, by its profile (none while the
-    /// battery monitor is off).
-    fn compute_levels(&self) -> Vec<BatteryLevel> {
-        if !self.batteries_enabled {
+    /// What each monitor measures: the level by its profile for battery
+    /// monitors, the value for generic ones (none while monitors are off).
+    fn compute_states(&self) -> Vec<MonitorState> {
+        if !self.monitors_enabled {
             return Vec::new();
         }
-        self.batteries
+        self.monitors
             .iter()
             .map(|m| {
-                let value = self
-                    .nodes
-                    .get(&m.device_id)
-                    .and_then(|n| battery::value_of(n, &m.key));
-                let (percent, error) =
-                    match value.and_then(|v| self.profile_set.percent(&m.profile, v)) {
-                        Some(Ok(p)) => (Some(p), None),
-                        Some(Err(e)) => (None, Some(e)),
-                        None => (None, None),
-                    };
-                BatteryLevel {
+                let node = self.nodes.get(&m.device_id);
+                let value = node.and_then(|n| battery::value_of(n, &m.key));
+                let reading = node.and_then(|n| monitor::reading(n, &m.key));
+                let spec = node
+                    .and_then(|n| n.recognition.model.as_ref())
+                    .and_then(|model| model.value(&m.key));
+                let shown = reading.as_ref().map(|v| match spec {
+                    Some(spec) => spec.display(v),
+                    None => v.to_string(),
+                });
+                let (percent, error) = match m.kind {
+                    monitor::MonitorKind::Battery => {
+                        match value.and_then(|v| self.profile_set.percent(&m.profile, v)) {
+                            Some(Ok(p)) => (Some(p), None),
+                            Some(Err(e)) => (None, Some(e)),
+                            None => (None, None),
+                        }
+                    }
+                    monitor::MonitorKind::Generic => (None, None),
+                };
+                MonitorState {
                     device_id: m.device_id.clone(),
                     key: m.key.clone(),
                     value,
                     percent,
+                    shown,
                     error,
+                    triggered: self
+                        .triggered
+                        .contains_key(&(m.device_id.clone(), m.key.clone())),
+                    reported: node.and_then(|n| n.last_report),
+                    silent: self
+                        .silent
+                        .contains_key(&(m.device_id.clone(), m.key.clone())),
                 }
             })
             .collect()
     }
 
-    /// Works out the levels again, and tells the frontends if they changed.
+    /// Works out the states again, raises and ends notifications, and tells
+    /// the frontends if anything changed.
     fn update_levels(&mut self) {
-        let levels = self.compute_levels();
-        if levels != self.levels {
-            self.levels = levels.clone();
-            self.emit(Event::BatteryLevels(levels));
+        let states = self.compute_states();
+        let before = std::mem::replace(&mut self.states, states);
+        self.check_monitors();
+        self.check_silence();
+        for state in &mut self.states {
+            let id = (state.device_id.clone(), state.key.clone());
+            state.triggered = self.triggered.contains_key(&id);
+            state.silent = self.silent.contains_key(&id);
         }
-        self.check_low_batteries();
+        if self.states != before {
+            self.emit(Event::MonitorStates(self.states.clone()));
+        }
     }
 
     pub fn notifications(&self) -> &[Notification] {
         &self.notifications
     }
 
-    /// Raises a notification for each monitor that fell below its notify
-    /// level, and withdraws it once the battery is back up (replaced).
-    fn check_low_batteries(&mut self) {
+    /// Raises a notification for each monitor whose condition started to
+    /// hold, and marks it ended once the condition stops (past the margin).
+    /// One that was dismissed stays dismissed until then.
+    fn check_monitors(&mut self) {
+        if !self.monitors_enabled {
+            let end: Vec<u64> = std::mem::take(&mut self.triggered).into_values().collect();
+            if self.end_notifications(&end) {
+                self.notifications_dirty = true;
+            }
+            return;
+        }
         let mut raise = Vec::new();
-        let mut withdraw = Vec::new();
-        let mut low = BTreeMap::new();
-        for (monitor, level) in self.batteries.iter().zip(&self.levels) {
-            let Some(below) = monitor.notify_below else {
-                continue;
+        let mut end = Vec::new();
+        let mut triggered = BTreeMap::new();
+        for (m, state) in self.monitors.iter().zip(&self.states) {
+            let id = (m.device_id.clone(), m.key.clone());
+            let before = self.triggered.get(&id).copied();
+            // Only values reported since the start: one read back from the
+            // history may be old.
+            let live = self
+                .nodes
+                .get(&m.device_id)
+                .and_then(|n| n.properties.get(&m.key))
+                .is_some_and(|p| !p.restored);
+            let reading = match m.kind {
+                _ if !live => None,
+                monitor::MonitorKind::Battery => state.percent.map(Value::Number),
+                monitor::MonitorKind::Generic => self
+                    .nodes
+                    .get(&m.device_id)
+                    .and_then(|n| monitor::reading(n, &m.key)),
             };
-            let id = (monitor.device_id.clone(), monitor.key.clone());
-            match (self.low_batteries.get(&id), level.percent) {
-                // Back up: replaced or recharged.
-                (Some(&n), Some(p)) if p >= below + BATTERY_RECOVERY => withdraw.push(n),
-                // Still low (or no level right now).
-                (Some(&n), _) => {
-                    low.insert(id, n);
+            let holds = monitor::holds(m, reading.as_ref(), before.is_some());
+            match (before, holds) {
+                (Some(n), true) => {
+                    triggered.insert(id, n);
                 }
-                (None, Some(p)) if p < below => raise.push((id, monitor, p, below)),
-                (None, _) => {}
+                (Some(n), false) => end.push(n),
+                (None, true) => raise.push((id, m, state)),
+                (None, false) => {}
             }
         }
-        // Monitors that were removed or no longer notify.
-        for (id, n) in &self.low_batteries {
-            if !low.contains_key(id) && !raise.iter().any(|(r, ..)| r == id) {
-                withdraw.push(*n);
+        // Monitors that were removed.
+        for (id, n) in &self.triggered {
+            if !self
+                .monitors
+                .iter()
+                .any(|m| (m.device_id.as_str(), m.key.as_str()) == (id.0.as_str(), id.1.as_str()))
+            {
+                end.push(*n);
             }
         }
-        withdraw.dedup();
+        end.dedup();
         let raise: Vec<_> = raise
             .into_iter()
-            .map(|(id, monitor, percent, below)| {
-                let device = self.devices.iter().find(|d| d.id == monitor.device_id);
-                let mut text = format!("Battery low: {}", self.device_name(&monitor.device_id));
-                if let Some(location) = self.location_label(device.and_then(|d| d.location)) {
-                    text.push_str(&format!(" in {location}"));
-                }
-                text.push_str(&format!(
-                    " is at {percent:.0} % ({}, notify below {} %)",
-                    monitor.key,
-                    crate::node::Value::Number(below)
-                ));
-                (id, text)
+            .map(|(id, m, state)| {
+                let source = match m.kind {
+                    monitor::MonitorKind::Battery => "Battery monitor",
+                    monitor::MonitorKind::Generic => "Monitor",
+                };
+                (id, m.level, source, self.monitor_text(m, state))
             })
             .collect();
         // They stay (the window is a log), marked as ended.
-        let mut changed = self.end_notifications(&withdraw);
-        for (id, text) in raise {
-            let n = self
-                .log(Level::Warn, "Battery monitor", text, true)
-                .unwrap_or(0);
-            low.insert(id, n);
+        let mut changed = self.end_notifications(&end);
+        for (id, level, source, text) in raise {
+            let n = self.log(level, source, text, true).unwrap_or(0);
+            triggered.insert(id, n);
             changed = true;
         }
-        self.low_batteries = low;
+        self.triggered = triggered;
         if changed {
             self.notifications_dirty = true;
+        }
+    }
+
+    /// Raises a notification for each monitor whose value has been silent
+    /// longer than its `silent_after`, and ends it when the value is
+    /// reported again. True if any notification changed.
+    fn check_silence(&mut self) -> bool {
+        let now = self.rule_clock();
+        let mut keep = BTreeMap::new();
+        let mut raise = Vec::new();
+        if self.monitors_enabled {
+            for m in &self.monitors {
+                let id = (m.device_id.clone(), m.key.clone());
+                let last = self.nodes.get(&m.device_id).and_then(|n| n.last_report);
+                if !monitor::is_silent(m, last, self.started_at, now) {
+                    continue;
+                }
+                match self.silent.get(&id) {
+                    Some(&n) => {
+                        keep.insert(id, n);
+                    }
+                    None => raise.push((id, m.clone(), last)),
+                }
+            }
+        }
+        let end: Vec<u64> = self
+            .silent
+            .iter()
+            .filter(|(id, _)| !keep.contains_key(*id))
+            .map(|(_, n)| *n)
+            .collect();
+        if end.is_empty() && raise.is_empty() {
+            return false;
+        }
+        self.end_notifications(&end);
+        for (id, m, last) in raise {
+            let source = match m.kind {
+                monitor::MonitorKind::Battery => "Battery monitor",
+                monitor::MonitorKind::Generic => "Monitor",
+            };
+            let text = self.silence_text(&m, last, now);
+            let n = self.log(m.silent_level, source, text, true).unwrap_or(0);
+            keep.insert(id, n);
+        }
+        self.silent = keep;
+        self.notifications_dirty = true;
+        true
+    }
+
+    /// "Freezer in Kitchen: nothing reported for 1d2h (last Dec 20 14:03)".
+    fn silence_text(&self, m: &Monitor, last: Option<i64>, now: i64) -> String {
+        let device = self.devices.iter().find(|d| d.id == m.device_id);
+        let mut name = self.device_name(&m.device_id);
+        if let Some(location) = self.location_label(device.and_then(|d| d.location)) {
+            name.push_str(&format!(" in {location}"));
+        }
+        let since = last.unwrap_or(self.started_at).max(self.started_at);
+        let minutes = u32::try_from((now - since).max(0) / 60_000).unwrap_or(u32::MAX);
+        let age = monitor::Period { minutes };
+        let when = |ts: i64| {
+            chrono::DateTime::from_timestamp_millis(ts)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%b %d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default()
+        };
+        match last {
+            Some(t) => format!("{name}: nothing reported for {age} (last {})", when(t)),
+            None => format!("{name}: nothing reported for {age}, since the daemon started"),
+        }
+    }
+
+    /// The notification text of a monitor whose condition holds.
+    fn monitor_text(&self, m: &Monitor, state: &MonitorState) -> String {
+        let device = self.devices.iter().find(|d| d.id == m.device_id);
+        let mut name = self.device_name(&m.device_id);
+        if let Some(location) = self.location_label(device.and_then(|d| d.location)) {
+            name.push_str(&format!(" in {location}"));
+        }
+        let shown = state.shown.clone().unwrap_or_else(|| "—".into());
+        if let Some(text) = &m.text {
+            let value = match state.percent {
+                Some(p) => format!("{p:.0} %"),
+                None => shown,
+            };
+            return text.replace("{value}", &value);
+        }
+        let threshold = m.threshold.clone().unwrap_or(Value::Null);
+        match m.kind {
+            monitor::MonitorKind::Battery => format!(
+                "Battery low: {name} is at {:.0} % ({}, notify below {threshold} %)",
+                state.percent.unwrap_or_default(),
+                m.key,
+            ),
+            monitor::MonitorKind::Generic => {
+                let spec = self
+                    .nodes
+                    .get(&m.device_id)
+                    .and_then(|n| n.recognition.model.as_ref())
+                    .and_then(|model| model.value(&m.key));
+                match m.when {
+                    monitor::Condition::Is => format!("{name}: {} is {shown}", m.key),
+                    _ => format!(
+                        "{name}: {} is {shown}, {}",
+                        m.key,
+                        m.condition_text(spec).unwrap_or_default()
+                    ),
+                }
+            }
         }
     }
 
@@ -2018,25 +2508,16 @@ impl Hub {
     /// Dismisses a notification, or all of them. A low battery that was
     /// dismissed notifies again only after it has been replaced.
     /// `level`: with no `id`, only those at that level or more important.
-    fn dismiss_notification(
-        &mut self,
-        id: Option<u64>,
-        level: Option<Level>,
-    ) -> Result<String, String> {
-        match id {
-            Some(id) => {
-                if self.remove_notifications(|n| n.id == id) == 0 {
-                    return Err("That notification is gone already".into());
-                }
-                Ok("Dismissed the notification".into())
-            }
-            None => {
-                let level = level.unwrap_or(Level::Trace);
-                match self.remove_notifications(|n| n.level <= level) {
-                    0 => Err("There are no notifications".into()),
-                    _ => Ok("Dismissed all notifications".into()),
-                }
-            }
+    fn dismiss_notifications(&mut self, ids: Vec<u64>) -> Result<String, String> {
+        let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        match (
+            ids.len(),
+            self.remove_notifications(|n| wanted.contains(&n.id)),
+        ) {
+            (1, 0) => Err("That notification is gone already".into()),
+            (_, 0) => Err("There are no notifications".into()),
+            (_, 1) => Ok("Dismissed the notification".into()),
+            (_, n) => Ok(format!("Dismissed {n} notifications")),
         }
     }
 
@@ -2074,13 +2555,15 @@ impl Hub {
                 for update in updates {
                     self.apply(source, update);
                 }
+                // A new device, or a new value, may be one that can be set.
+                self.update_controls();
             }
         }
     }
 
     /// Merges what a source says about a device into its node.
     fn apply(&mut self, source: usize, update: NodeUpdate) {
-        let now = history::now_ms();
+        let now = self.rule_clock();
         let recording = self.history.is_some() && self.is_selected(&update.id);
         let is_new = !self.nodes.contains_key(&update.id);
         let source_name = self.sources.get(source).map_or("", |s| s.name.as_str());
@@ -2097,6 +2580,13 @@ impl Hub {
             }
             None => false,
         };
+        let reported = update
+            .values
+            .iter()
+            .any(|(k, _)| !crate::catalog::AVAILABILITY_KEYS.contains(&k.as_str()));
+        if update.origin.is_some() && !update.retained && reported {
+            node.last_report = Some(now);
+        }
         node.info.extend(update.info);
         if update.online.is_some() {
             node.online = update.online;
@@ -2120,6 +2610,7 @@ impl Hub {
                 Event::Values {
                     id: node.id.clone(),
                     last_seen: node.last_seen,
+                    last_report: node.last_report,
                     online: node.online,
                     values: update
                         .values
@@ -2131,7 +2622,7 @@ impl Hub {
         let id = node.id.clone();
         let source = node.source.clone();
         self.emit(event);
-        if self.batteries.iter().any(|b| b.device_id == id) {
+        if self.monitors.iter().any(|b| b.device_id == id) {
             self.update_levels();
         }
         if !self.rule_set.is_empty() {
@@ -2139,16 +2630,29 @@ impl Hub {
             self.reported = Some((id.clone(), keys));
             self.update_rules(false);
         }
-        // My devices remember the source they come from (filled in for
-        // devices saved before sources were, or when it was renamed).
-        if let Some(device) = self.devices.iter_mut().find(|d| d.id == id)
-            && device.source != source
-            && !source.is_empty()
-        {
-            device.source = source;
-            let note = self.devices_changed(String::new()).unwrap_or_default();
-            if !note.is_empty() {
-                eprintln!("Recording the source of {id}{note}");
+        // My devices remember the source they come from (e.g. when it was
+        // renamed), and the vendor and model they report.
+        let (vendor, model) = self
+            .nodes
+            .get(&id)
+            .map(|n| (n.info.get("vendor").cloned(), n.info.get("model").cloned()))
+            .unwrap_or_default();
+        if let Some(device) = self.devices.iter_mut().find(|d| d.id == id) {
+            let mut changed = false;
+            if device.source != source && !source.is_empty() {
+                device.source = source;
+                changed = true;
+            }
+            if model.is_some() && (device.vendor != vendor || device.model != model) {
+                device.vendor = vendor;
+                device.model = model;
+                changed = true;
+            }
+            if changed {
+                let note = self.devices_changed(String::new()).unwrap_or_default();
+                if !note.is_empty() {
+                    eprintln!("Recording {id}{note}");
+                }
             }
         }
     }
@@ -2162,7 +2666,49 @@ impl Hub {
 
     // ----- Requests from frontends -----
 
+    /// A request from the frontend `from`, which the log names for changes
+    /// made by hand.
+    pub fn request_from(
+        &mut self,
+        request: Request,
+        from: Option<String>,
+    ) -> Result<Reply, String> {
+        self.frontend = from;
+        let result = self.request(request);
+        self.frontend = None;
+        result
+    }
+
+    /// The log's source for something done by hand on `screen`, with the
+    /// frontend if known: "Automations screen · TUI pts/5".
+    fn by_hand(&self, screen: &str) -> String {
+        match &self.frontend {
+            Some(f) => format!("{screen} · {f}"),
+            None => screen.to_string(),
+        }
+    }
+
     pub fn request(&mut self, request: Request) -> Result<Reply, String> {
+        // Changes to devices and locations are logged with their frontend.
+        let configures = matches!(
+            request,
+            Request::AddDevice { .. }
+                | Request::RenameDevice { .. }
+                | Request::RemoveDevice { .. }
+                | Request::SetLocation { .. }
+                | Request::AddLocation { .. }
+                | Request::RenameLocation { .. }
+                | Request::RemoveLocation { .. }
+        );
+        let reply = self.handle(request);
+        if configures && let Ok(Reply::Done(text)) = &reply {
+            let source = self.by_hand("Configuration");
+            self.log(Level::Debug, &source, text.clone(), false);
+        }
+        reply
+    }
+
+    fn handle(&mut self, request: Request) -> Result<Reply, String> {
         match request {
             Request::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()))),
             Request::AddDevice { id, name, location } => self
@@ -2180,14 +2726,14 @@ impl Hub {
                 self.rename_location(id, &new_name).map(Reply::Done)
             }
             Request::RemoveLocation { id } => self.remove_location(id).map(Reply::Done),
-            Request::SetBattery { monitor, replace } => {
-                self.set_battery(monitor, replace).map(Reply::Done)
+            Request::SetMonitor { monitor, replace } => {
+                self.set_monitor(monitor, replace).map(Reply::Done)
             }
-            Request::RemoveBattery { device_id, key } => {
-                self.remove_battery(&device_id, &key).map(Reply::Done)
+            Request::RemoveMonitor { device_id, key } => {
+                self.remove_monitor(&device_id, &key).map(Reply::Done)
             }
-            Request::DismissNotification { id, level } => {
-                self.dismiss_notification(id, level).map(Reply::Done)
+            Request::DismissNotification { ids } => {
+                self.dismiss_notifications(ids).map(Reply::Done)
             }
             Request::SnoozeNotification { id } => self.snooze_notification(id).map(Reply::Done),
             Request::PauseAutomations { paused } => self.pause_automations(paused).map(Reply::Done),
@@ -2218,10 +2764,10 @@ impl Hub {
             nodes: self.nodes.values().cloned().collect(),
             devices: self.devices.clone(),
             locations: self.locations.clone(),
-            batteries: self.batteries.clone(),
+            monitors: self.monitors.clone(),
             battery_profiles: self.profiles.clone(),
-            battery_levels: self.levels.clone(),
-            batteries_enabled: self.batteries_enabled,
+            monitor_states: self.states.clone(),
+            monitors_enabled: self.monitors_enabled,
             notifications: self.notifications.clone(),
             automations: self.automations.clone(),
             rule_states: self.rule_states.clone(),
@@ -2229,6 +2775,7 @@ impl Hub {
             variables: self.variables.clone(),
             history: self.history.as_ref().map(|h| h.backend_name().to_string()),
             window_level: self.window_level,
+            controls: self.controls_map(),
         }
     }
 
@@ -2260,6 +2807,8 @@ impl Hub {
             source: node.source.clone(),
             friendly_name: None,
             location: None,
+            vendor: node.info.get("vendor").cloned(),
+            model: node.info.get("model").cloned(),
         };
         device.friendly_name = Self::friendly_name(&device.name, name)?;
         // An existing location (any case), or a new one. Everything is
@@ -2315,8 +2864,9 @@ impl Hub {
         let new_name = friendly.as_deref().unwrap_or(&discovered);
         self.check_name_free(id, new_name, location)?;
         let device = self.devices.iter_mut().find(|d| d.id == id).unwrap();
+        let old = device.display_name().to_string();
         device.friendly_name = friendly;
-        let message = format!("Renamed to {}", device.display_name());
+        let message = format!("Renamed {old} to {}", device.display_name());
         self.devices_changed(message)
     }
 
@@ -2328,10 +2878,10 @@ impl Hub {
             .ok_or("The device is not in My devices")?;
         let device = self.devices.remove(i);
         // Its battery monitors go with it.
-        let before = self.batteries.len();
-        self.batteries.retain(|b| b.device_id != id);
-        if self.batteries.len() != before {
-            self.emit(Event::Batteries(self.batteries.clone()));
+        let before = self.monitors.len();
+        self.monitors.retain(|b| b.device_id != id);
+        if self.monitors.len() != before {
+            self.emit(Event::Monitors(self.monitors.clone()));
             self.update_levels();
         }
         self.devices_changed(format!("Removed {}", device.display_name()))
@@ -2345,42 +2895,51 @@ impl Hub {
             .map_or(id.to_string(), |d| d.display_name().to_string())
     }
 
-    fn set_battery(
+    fn set_monitor(
         &mut self,
-        monitor: BatteryMonitor,
+        monitor: Monitor,
         replace: Option<(String, String)>,
     ) -> Result<String, String> {
-        let monitor = BatteryMonitor {
+        let text = monitor
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        let mut monitor = Monitor {
             key: monitor.key.trim().to_string(),
+            text,
             ..monitor
         };
+        if monitor.kind == monitor::MonitorKind::Generic {
+            monitor.profile.clear();
+        }
         monitor.validate()?;
         if !self.is_selected(&monitor.device_id) {
             return Err("Only devices in My devices can be monitored".into());
         }
-        let profile =
-            battery::find(&self.profiles.profiles, &monitor.profile).ok_or_else(|| {
-                format!(
-                    "There is no battery profile named \"{}\"",
-                    monitor.profile.trim()
-                )
-            })?;
-        let monitor = BatteryMonitor {
-            profile: profile.name.clone(),
-            ..monitor
-        };
-        let same = |b: &BatteryMonitor, (id, key): (&str, &str)| b.device_id == id && b.key == key;
+        if monitor.kind == monitor::MonitorKind::Battery {
+            let profile =
+                battery::find(&self.profiles.profiles, &monitor.profile).ok_or_else(|| {
+                    format!(
+                        "There is no battery profile named \"{}\"",
+                        monitor.profile.trim()
+                    )
+                })?;
+            monitor.profile = profile.name.clone();
+        }
+        let same = |b: &Monitor, (id, key): (&str, &str)| b.device_id == id && b.key == key;
         let replacing = match &replace {
             Some((id, key)) => Some(
-                self.batteries
+                self.monitors
                     .iter()
                     .position(|b| same(b, (id, key)))
-                    .ok_or("That battery monitor no longer exists")?,
+                    .ok_or("That monitor no longer exists")?,
             ),
             None => None,
         };
         let taken = self
-            .batteries
+            .monitors
             .iter()
             .enumerate()
             .any(|(i, b)| Some(i) != replacing && same(b, (&monitor.device_id, &monitor.key)));
@@ -2388,37 +2947,41 @@ impl Hub {
             return Err(format!(
                 "{} {} is already monitored",
                 self.device_name(&monitor.device_id),
-                monitor.key
+                monitor.value_label()
             ));
         }
-        let what = format!("{} {}", self.device_name(&monitor.device_id), monitor.key);
+        let what = format!(
+            "{} {}",
+            self.device_name(&monitor.device_id),
+            monitor.value_label()
+        );
         let message = match replacing {
             Some(i) => {
-                self.batteries[i] = monitor;
-                format!("Changed the battery monitor of {what}")
+                self.monitors[i] = monitor;
+                format!("Changed the monitor of {what}")
             }
             None => {
-                self.batteries.push(monitor);
-                format!("Monitoring the battery of {what}")
+                self.monitors.push(monitor);
+                format!("Monitoring {what}")
             }
         };
-        self.batteries_changed(message)
+        self.monitors_changed(message)
     }
 
-    fn remove_battery(&mut self, device_id: &str, key: &str) -> Result<String, String> {
+    fn remove_monitor(&mut self, device_id: &str, key: &str) -> Result<String, String> {
         let i = self
-            .batteries
+            .monitors
             .iter()
             .position(|b| b.device_id == device_id && b.key == key)
-            .ok_or("That battery monitor no longer exists")?;
-        self.batteries.remove(i);
+            .ok_or("That monitor no longer exists")?;
+        self.monitors.remove(i);
         let message = format!("Stopped monitoring {} {key}", self.device_name(device_id));
-        self.batteries_changed(message)
+        self.monitors_changed(message)
     }
 
     /// Saves and tells the frontends that the battery monitors changed.
-    fn batteries_changed(&mut self, message: String) -> Result<String, String> {
-        self.emit(Event::Batteries(self.batteries.clone()));
+    fn monitors_changed(&mut self, message: String) -> Result<String, String> {
+        self.emit(Event::Monitors(self.monitors.clone()));
         self.update_levels();
         Ok(self.save(message))
     }
@@ -2586,7 +3149,7 @@ impl Hub {
         let saved = Saved {
             locations: self.locations.clone(),
             devices: self.devices.clone(),
-            batteries: self.batteries.clone(),
+            monitors: self.monitors.clone(),
         };
         match store::save(path, &saved) {
             Ok(()) => message,
@@ -2655,6 +3218,14 @@ pub(crate) fn test_sources() -> Vec<SourceState> {
 }
 
 /// An automations file as last read.
+struct LoadedMapper {
+    modified: Option<SystemTime>,
+    /// Its newest version that compiled.
+    good: Option<Arc<MapperFile>>,
+    /// Why its newest version doesn't compile.
+    error: Option<String>,
+}
+
 struct LoadedFile {
     modified: Option<SystemTime>,
     /// Its newest version that compiled.
@@ -2709,6 +3280,15 @@ struct SavedState {
     rules: Vec<SavedRule>,
     #[serde(default, rename = "trigger")]
     triggers: Vec<SavedTrigger>,
+}
+
+/// What a rule or trigger did with its `count` commands: as `before`, unless
+/// it now has a different number of them.
+fn kept_sent(before: Option<&Vec<Option<Sent>>>, count: usize) -> Vec<Option<Sent>> {
+    match before {
+        Some(b) if b.len() == count => b.clone(),
+        _ => vec![None; count],
+    }
 }
 
 /// The text of `automation_state.toml` for these states.
@@ -2770,6 +3350,8 @@ fn load_state(path: &Path) -> Option<(Vec<RuleState>, Vec<TriggerState>)> {
             next_notice: r.next_notice,
             error: None,
             notice: None,
+            sent_on: Vec::new(),
+            sent_off: Vec::new(),
         })
         .collect();
     let triggers = state
@@ -2783,6 +3365,7 @@ fn load_state(path: &Path) -> Option<(Vec<RuleState>, Vec<TriggerState>)> {
             error: None,
             failed: None,
             notice: None,
+            sent: Vec::new(),
         })
         .collect();
     Some((rules, triggers))
@@ -2839,7 +3422,7 @@ fn wants_history(node: &Node, key: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node::Value;
     use crate::protocol::ConnStatus;
@@ -3301,19 +3884,194 @@ mod tests {
     }
 
     #[test]
+    fn generic_monitors_notify_while_their_condition_holds() {
+        use crate::monitor::{Condition, MonitorKind};
+        let mut h = hub();
+        h.mqtt("home/f/temp", b"20");
+        h.mqtt("home/d/open", b"false");
+        for (id, name) in [("plain:home/f", "Freezer"), ("plain:home/d", "Door")] {
+            h.request(Request::AddDevice {
+                id: id.into(),
+                name: name.into(),
+                location: None,
+            })
+            .unwrap();
+        }
+        let generic = |id: &str, key: &str, when, threshold| Monitor {
+            kind: MonitorKind::Generic,
+            when,
+            threshold: Some(threshold),
+            ..Monitor::battery(id, key, "", None)
+        };
+        let warm = Monitor {
+            level: Level::Error,
+            margin: Some(2.0),
+            ..generic(
+                "plain:home/f",
+                "temp",
+                Condition::Above,
+                Value::Number(25.0),
+            )
+        };
+        h.request(Request::SetMonitor {
+            monitor: warm,
+            replace: None,
+        })
+        .unwrap();
+        let open = Monitor {
+            level: Level::Info,
+            text: Some("The door is {value}".into()),
+            ..generic("plain:home/d", "open", Condition::Is, Value::Bool(true))
+        };
+        h.request(Request::SetMonitor {
+            monitor: open,
+            replace: None,
+        })
+        .unwrap();
+        let open_ones = |h: &Hub| -> Vec<(Level, String)> {
+            h.notifications()
+                .iter()
+                .filter(|n| n.ended.is_none())
+                .map(|n| (n.level, n.text.clone()))
+                .collect()
+        };
+        assert!(open_ones(&h).is_empty());
+        // Above 25: an error, until it is back at 23 or less.
+        h.mqtt("home/f/temp", b"26.5");
+        assert_eq!(
+            open_ones(&h),
+            [(Level::Error, "Freezer: temp is 26.5, above 25".to_string())]
+        );
+        assert_eq!(h.notifications()[0].source, "Monitor");
+        assert!(h.monitor_states()[0].triggered);
+        h.mqtt("home/f/temp", b"24");
+        assert_eq!(open_ones(&h).len(), 1, "within the margin");
+        h.mqtt("home/f/temp", b"23");
+        assert!(open_ones(&h).is_empty());
+        assert!(!h.monitor_states()[0].triggered);
+        // Is: the door open, with its own text.
+        h.mqtt("home/d/open", b"true");
+        assert_eq!(
+            open_ones(&h),
+            [(Level::Info, "The door is true".to_string())]
+        );
+        h.mqtt("home/d/open", b"false");
+        assert!(open_ones(&h).is_empty());
+        // Numbers can't be compared with text.
+        let err = h
+            .request(Request::SetMonitor {
+                monitor: generic(
+                    "plain:home/f",
+                    "temp",
+                    Condition::Below,
+                    Value::Text("x".into()),
+                ),
+                replace: Some(("plain:home/f".into(), "temp".into())),
+            })
+            .unwrap_err();
+        assert!(err.contains("needs a number"), "{err}");
+    }
+
+    #[test]
+    fn silent_devices_are_notified() {
+        use crate::monitor::{MonitorKind, Period};
+        let mut h = hub();
+        h.mqtt("home/f/temp", b"20");
+        h.request(Request::AddDevice {
+            id: "plain:home/f".into(),
+            name: "Freezer".into(),
+            location: None,
+        })
+        .unwrap();
+        // Silence only: no value, no threshold.
+        let m = Monitor {
+            kind: MonitorKind::Generic,
+            silent_after: Some(Period { minutes: 60 }),
+            silent_level: Level::Error,
+            ..Monitor::battery("plain:home/f", "", "", None)
+        };
+        let r = h
+            .request(Request::SetMonitor {
+                monitor: m,
+                replace: None,
+            })
+            .unwrap();
+        assert_eq!(r, Reply::Done("Monitoring Freezer (any)".into()));
+        let open = |h: &Hub| -> Vec<(Level, String)> {
+            h.notifications()
+                .iter()
+                .filter(|n| n.ended.is_none())
+                .map(|n| (n.level, n.text.clone()))
+                .collect()
+        };
+        h.advance(30 * 60_000);
+        // Any value counts, not just one.
+        h.mqtt("home/f/door", b"closed");
+        h.advance(59 * 60_000);
+        assert!(open(&h).is_empty());
+        // Availability, and retained messages, don't.
+        h.mqtt("home/f/availability", b"online");
+        let mut retained = NodeUpdate::new(
+            "plain:home/f".into(),
+            "home/f".into(),
+            crate::node::Protocol::Plain,
+        );
+        retained.origin = Some("home/f/temp".into());
+        retained.values.push(("temp".into(), Value::Number(20.0)));
+        retained.retained = true;
+        h.on_source(0, SourceEvent::Received(vec![retained]));
+        h.advance(60_000);
+        let got = open(&h);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, Level::Error);
+        assert!(
+            got[0]
+                .1
+                .starts_with("Freezer: nothing reported for 1h (last "),
+            "{got:?}"
+        );
+        assert!(h.monitor_states()[0].silent);
+        // Ticks don't raise it again; a report ends it.
+        h.advance(10 * 60_000);
+        assert_eq!(h.notifications().len(), 1);
+        h.mqtt("home/f/temp", b"20");
+        assert!(open(&h).is_empty());
+        assert!(!h.monitor_states()[0].silent);
+
+        // After a start without a report: counted from the start.
+        h.started_at = h.rule_clock();
+        if let Some(n) = h.nodes.get_mut("plain:home/f") {
+            n.last_report = None;
+        }
+        h.advance(59 * 60_000);
+        assert!(open(&h).is_empty());
+        h.advance(60_000);
+        let got = open(&h);
+        assert!(
+            got[0]
+                .1
+                .contains("nothing reported for 1h, since the daemon started"),
+            "{got:?}"
+        );
+        // Removing the monitor ends it.
+        h.request(Request::RemoveMonitor {
+            device_id: "plain:home/f".into(),
+            key: "".into(),
+        })
+        .unwrap();
+        h.advance(1_000);
+        assert!(open(&h).is_empty());
+    }
+
+    #[test]
     fn battery_monitors_are_checked_and_follow_their_device() {
         let mut h = hub();
         h.set_profiles(ProfileSet::compile(battery::STARTER_PROFILES).unwrap());
         h.mqtt("home/a/battery", b"80");
         h.mqtt("home/b/voltage", b"2900");
-        let monitor = |id: &str, key: &str, profile: &str| BatteryMonitor {
-            device_id: id.into(),
-            key: key.into(),
-            profile: profile.into(),
-            notify_below: None,
-        };
-        let set = |h: &mut Hub, m: BatteryMonitor, replace: Option<(&str, &str)>| {
-            h.request(Request::SetBattery {
+        let monitor = |id: &str, key: &str, profile: &str| Monitor::battery(id, key, profile, None);
+        let set = |h: &mut Hub, m: Monitor, replace: Option<(&str, &str)>| {
+            h.request(Request::SetMonitor {
                 monitor: m,
                 replace: replace.map(|(a, b)| (a.into(), b.into())),
             })
@@ -3331,11 +4089,8 @@ mod tests {
         }
         // The profile's name is stored as the file spells it.
         let r = set(&mut h, monitor("plain:home/a", "battery", "percent"), None).unwrap();
-        assert_eq!(
-            r,
-            Reply::Done("Monitoring the battery of Remote battery".into())
-        );
-        assert_eq!(h.batteries()[0].profile, "Percent");
+        assert_eq!(r, Reply::Done("Monitoring Remote battery".into()));
+        assert_eq!(h.monitors()[0].profile, "Percent");
         // An unknown profile, or the same value twice, is refused.
         let err = set(&mut h, monitor("plain:home/b", "voltage", "AAAA"), None).unwrap_err();
         assert_eq!(err, "There is no battery profile named \"AAAA\"");
@@ -3353,26 +4108,26 @@ mod tests {
             Some(("plain:home/b", "voltage")),
         )
         .unwrap();
-        assert_eq!(h.batteries().len(), 2);
-        assert_eq!(h.batteries()[1].profile, "CR2450 (mV)");
+        assert_eq!(h.monitors().len(), 2);
+        assert_eq!(h.monitors()[1].profile, "CR2450 (mV)");
         // Removing a device removes its monitors; removing a monitor works.
         h.request(Request::RemoveDevice {
             id: "plain:home/a".into(),
         })
         .unwrap();
-        assert_eq!(h.batteries().len(), 1);
+        assert_eq!(h.monitors().len(), 1);
         let r = h
-            .request(Request::RemoveBattery {
+            .request(Request::RemoveMonitor {
                 device_id: "plain:home/b".into(),
                 key: "voltage".into(),
             })
             .unwrap();
         assert_eq!(r, Reply::Done("Stopped monitoring Sensor voltage".into()));
-        assert!(h.batteries().is_empty());
+        assert!(h.monitors().is_empty());
         assert!(
             h.take_events()
                 .iter()
-                .any(|(_, e)| matches!(e, Event::Batteries(_)))
+                .any(|(_, e)| matches!(e, Event::Monitors(_)))
         );
     }
 
@@ -3422,19 +4177,6 @@ mod tests {
                 error: None,
             }
         );
-        // An old battery_profiles.toml next to it is converted.
-        std::fs::remove_file(&path).unwrap();
-        let old = path.with_extension("toml");
-        std::fs::write(
-            &old,
-            "[[profile]]\nname = \"Mine\"\nmin = 2500\nmax = 3100\n",
-        )
-        .unwrap();
-        let mut h = hub();
-        h.watch_profiles(&path);
-        let profiles = &h.battery_profiles().profiles;
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].range().unwrap(), "2500 – 3100");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3457,18 +4199,13 @@ mod tests {
             location: None,
         })
         .unwrap();
-        let monitor = |profile: &str| BatteryMonitor {
-            device_id: "plain:home/b".into(),
-            key: "voltage".into(),
-            profile: profile.into(),
-            notify_below: None,
-        };
-        h.request(Request::SetBattery {
+        let monitor = |profile: &str| Monitor::battery("plain:home/b", "voltage", profile, None);
+        h.request(Request::SetMonitor {
             monitor: monitor("Curve"),
             replace: None,
         })
         .unwrap();
-        let level = |h: &Hub| h.battery_levels()[0].clone();
+        let level = |h: &Hub| h.monitor_states()[0].clone();
         assert_eq!(level(&h).value, Some(2700.0));
         assert_eq!(level(&h).percent, Some(30.0));
         // A new value gives a new level, sent to the frontends.
@@ -3478,11 +4215,11 @@ mod tests {
         assert!(
             h.take_events()
                 .iter()
-                .any(|(_, e)| matches!(e, Event::BatteryLevels(l) if l[0].percent == Some(80.0)))
+                .any(|(_, e)| matches!(e, Event::MonitorStates(l) if l[0].percent == Some(80.0)))
         );
-        assert_eq!(h.snapshot().battery_levels, h.battery_levels());
+        assert_eq!(h.snapshot().monitor_states, h.monitor_states());
         // A script that fails says why.
-        h.request(Request::SetBattery {
+        h.request(Request::SetMonitor {
             monitor: monitor("Broken"),
             replace: Some(("plain:home/b".into(), "voltage".into())),
         })
@@ -3493,7 +4230,7 @@ mod tests {
             id: "plain:home/b".into(),
         })
         .unwrap();
-        assert!(h.battery_levels().is_empty());
+        assert!(h.monitor_states().is_empty());
     }
 
     #[test]
@@ -3513,15 +4250,10 @@ mod tests {
         })
         .unwrap();
         let set = |h: &mut Hub, notify_below: Option<f64>| {
-            let replace = (!h.batteries().is_empty())
+            let replace = (!h.monitors().is_empty())
                 .then(|| ("plain:home/b".to_string(), "battery".to_string()));
-            h.request(Request::SetBattery {
-                monitor: BatteryMonitor {
-                    device_id: "plain:home/b".into(),
-                    key: "battery".into(),
-                    profile: "Percent".into(),
-                    notify_below,
-                },
+            h.request(Request::SetMonitor {
+                monitor: Monitor::battery("plain:home/b", "battery", "Percent", notify_below),
                 replace,
             })
             .unwrap();
@@ -3557,20 +4289,14 @@ mod tests {
         // Dismissed, it stays away while the battery stays low.
         let id = open(&h)[0].id;
         let r = h
-            .request(Request::DismissNotification {
-                id: Some(id),
-                level: None,
-            })
+            .request(Request::DismissNotification { ids: vec![id] })
             .unwrap();
         assert_eq!(r, Reply::Done("Dismissed the notification".into()));
         h.mqtt("home/b/battery", b"8");
         assert!(open(&h).is_empty());
         assert!(
-            h.request(Request::DismissNotification {
-                id: Some(id),
-                level: None,
-            })
-            .is_err()
+            h.request(Request::DismissNotification { ids: vec![id] })
+                .is_err()
         );
         // Turning notifying off, or removing the monitor, ends it.
         h.mqtt("home/b/battery", b"100");
@@ -3580,7 +4306,7 @@ mod tests {
         assert!(open(&h).is_empty());
         set(&mut h, Some(20.0));
         assert_eq!(open(&h).len(), 1, "low when turned on");
-        h.request(Request::RemoveBattery {
+        h.request(Request::RemoveMonitor {
             device_id: "plain:home/b".into(),
             key: "battery".into(),
         })
@@ -3588,15 +4314,15 @@ mod tests {
         assert!(open(&h).is_empty());
         // The ended ones stay until dismissed.
         assert!(!h.notifications().is_empty());
-        let r = h.request(Request::DismissNotification {
-            id: None,
-            level: None,
-        });
-        assert_eq!(r, Ok(Reply::Done("Dismissed all notifications".into())));
-        let r = h.request(Request::DismissNotification {
-            id: None,
-            level: None,
-        });
+        let r = {
+            let ids = h.notifications().iter().map(|n| n.id).collect();
+            h.request(Request::DismissNotification { ids })
+        };
+        assert!(matches!(r, Ok(Reply::Done(_))), "{r:?}");
+        let r = {
+            let ids = h.notifications().iter().map(|n| n.id).collect();
+            h.request(Request::DismissNotification { ids })
+        };
         assert_eq!(r, Err("There are no notifications".into()));
     }
 
@@ -3953,11 +4679,8 @@ mod tests {
         assert_eq!(open(&h).len(), 1);
         // Dismissed, it stays away while the rule is on...
         let id = h.notifications()[0].id;
-        h.request(Request::DismissNotification {
-            id: Some(id),
-            level: None,
-        })
-        .unwrap();
+        h.request(Request::DismissNotification { ids: vec![id] })
+            .unwrap();
         h.mqtt("home/freezer/temperature", b"-6");
         assert!(open(&h).is_empty());
         // ...and comes back after the rule was off.
@@ -4063,6 +4786,66 @@ mod tests {
     }
 
     #[test]
+    fn models_are_remembered_and_restored_values_dont_notify() {
+        use crate::monitor::{Condition, MonitorKind};
+        let mut h = hub();
+        h.history = Some(memory_history());
+        h.mqtt(
+            "zigbee2mqtt/bridge/devices",
+            br#"[{"type":"EndDevice","friendly_name":"0x05","definition":{"vendor":"Aqara","model":"WSDCGQ11LM"}}]"#,
+        );
+        h.mqtt("zigbee2mqtt/0x05", br#"{"humidity":40}"#);
+        h.request(Request::AddDevice {
+            id: "z2m:0x05".into(),
+            name: "Bath".into(),
+            location: None,
+        })
+        .unwrap();
+        let device = &h.devices()[0];
+        assert_eq!(
+            (device.vendor.as_deref(), device.model.as_deref()),
+            (Some("Aqara"), Some("WSDCGQ11LM"))
+        );
+        h.request(Request::SetMonitor {
+            monitor: Monitor {
+                kind: MonitorKind::Generic,
+                when: Condition::Above,
+                threshold: Some(Value::Number(50.0)),
+                ..Monitor::battery("z2m:0x05", "humidity", "", None)
+            },
+            replace: None,
+        })
+        .unwrap();
+        h.mqtt("zigbee2mqtt/0x05", br#"{"humidity":76.9}"#);
+        assert_eq!(h.notifications().len(), 1);
+        h.history.as_ref().unwrap().flush();
+
+        // As after a restart: nothing reported, nothing raised yet.
+        h.nodes.clear();
+        h.notifications.clear();
+        h.triggered.clear();
+        h.restore_values();
+        let node = &h.nodes["z2m:0x05"];
+        assert!(node.properties["humidity"].restored);
+        assert!(
+            node.recognition.model.is_some(),
+            "recognized from devices.toml"
+        );
+        assert_eq!(h.monitor_states()[0].shown.as_deref(), Some("76.9 %"));
+        let raised = |h: &Hub| {
+            h.notifications()
+                .iter()
+                .filter(|n| n.source == "Monitor")
+                .map(|n| n.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(raised(&h).is_empty(), "the value read back may be old");
+        // A live value is checked, with its unit.
+        h.mqtt("zigbee2mqtt/0x05", br#"{"humidity":77}"#);
+        assert_eq!(raised(&h), ["Bath: humidity is 77 %, above 50 %"]);
+    }
+
+    #[test]
     fn rules_continue_after_a_restart() {
         let dir = std::env::temp_dir().join(format!("smarthome-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4098,13 +4881,7 @@ mod tests {
             text.contains("[[rule]]") && text.contains("until"),
             "{text}"
         );
-        // Kept by a version from before names were per file: under the
-        // plain names. They carry over.
         assert!(text.contains(r#"name = "light/Light""#), "{text}");
-        let old = text
-            .replace(r#"name = "light/Light""#, r#"name = "Light""#)
-            .replace(r#"name = "light/Count""#, r#"name = "Count""#);
-        std::fs::write(dir.join(STATE_FILE), old).unwrap();
 
         // Restarted within the delay: still on, nothing sent, counts kept.
         let mut h = start(5 * 60_000);
@@ -4145,8 +4922,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("smarthome-auto-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // An old single file is no longer read, and says so.
-        std::fs::write(dir.join("automations.rhai"), FREEZER).unwrap();
         let folder = dir.join(AUTOMATIONS_DIR);
         let mut h = automated();
         h.watch_automations(&dir);
@@ -4158,13 +4933,6 @@ mod tests {
         assert!(
             snapshot.automations.rules.is_empty(),
             "the examples are comments"
-        );
-        assert!(
-            snapshot
-                .automations
-                .notice
-                .unwrap()
-                .contains("no longer read"),
         );
         // New and changed files are picked up on the next tick.
         let write = |name: &str, text: &str, secs: u64| {
@@ -4356,10 +5124,10 @@ mod tests {
         h.advance(14 * 60_000);
         assert_eq!(h.notifications()[0].id, first);
         // Dismissed, it comes back at the next repeat, with the current text.
-        h.request(Request::DismissNotification {
-            id: None,
-            level: None,
-        })
+        {
+            let ids = h.notifications().iter().map(|n| n.id).collect();
+            h.request(Request::DismissNotification { ids })
+        }
         .unwrap();
         h.mqtt("home/freezer/temperature", b"-4");
         h.advance(60_000);
@@ -4416,7 +5184,14 @@ mod tests {
         reset(&mut h, true).unwrap();
         assert_eq!(status(&h, "Warm"), RuleStatus::On);
         assert_eq!(h.rule_states()[0].until, None);
-        assert_eq!(open(&h).len(), 1);
+        // The rule's notification (the delay ended by hand is logged too).
+        let notes = |h: &Hub| {
+            open(h)
+                .into_iter()
+                .filter(|n| !n.text.ends_with("by hand"))
+                .count()
+        };
+        assert_eq!(notes(&h), 1);
         // And for delay_off: cancelling turns it off at once.
         h.mqtt("home/freezer/temperature", b"-18");
         assert_eq!(status(&h, "Warm"), RuleStatus::On);
@@ -4425,7 +5200,107 @@ mod tests {
             Ok(Reply::Done("Ended the delay of test/Warm".into()))
         );
         assert_eq!(status(&h, "Warm"), RuleStatus::Off);
-        assert!(open(&h).is_empty());
+        assert_eq!(notes(&h), 0);
+    }
+
+    #[test]
+    fn configuration_changes_are_logged_with_their_frontend() {
+        let mut h = lamp_hub();
+        let from = || Some("web 192.168.1.9".to_string());
+        h.request_from(
+            Request::RenameDevice {
+                id: "z2m:hall_lamp".into(),
+                name: "Ceiling".into(),
+            },
+            from(),
+        )
+        .unwrap();
+        h.request_from(
+            Request::AddLocation {
+                name: "Attic".into(),
+                device: None,
+            },
+            from(),
+        )
+        .unwrap();
+        // A refused change isn't logged.
+        assert!(
+            h.request_from(
+                Request::RenameDevice {
+                    id: "nothing".into(),
+                    name: "X".into(),
+                },
+                from(),
+            )
+            .is_err()
+        );
+        let entries: Vec<_> = h
+            .notifications()
+            .iter()
+            .filter(|n| n.source.starts_with("Configuration"))
+            .map(|n| (n.level, n.source.as_str(), n.text.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (
+                    Level::Debug,
+                    "Configuration · web 192.168.1.9",
+                    "Renamed Lamp to Ceiling"
+                ),
+                (
+                    Level::Debug,
+                    "Configuration · web 192.168.1.9",
+                    "Added location Attic"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn changes_by_hand_are_logged_with_their_frontend() {
+        let dir = std::env::temp_dir().join(format!("smarthome-byhand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = automated();
+        h.use_log(&LogConfig::default(), &dir);
+        h.mqtt("home/door/contact", b"true");
+        h.use_rules(timer_rules("delay_off: minutes(10),"));
+        h.mqtt("home/freezer/temperature", b"-5");
+        h.mqtt("home/freezer/temperature", b"-18");
+        assert_eq!(status(&h, "Warm"), RuleStatus::On, "its delay_off runs");
+        let from = Some("TUI pts/5".to_string());
+        h.request_from(
+            Request::CancelTimer {
+                rule: "warm".into(),
+            },
+            from,
+        )
+        .unwrap();
+        let entries: Vec<(String, String)> = h
+            .notifications()
+            .iter()
+            .map(|n| (n.source.clone(), n.text.clone()))
+            .collect();
+        let ended = entries
+            .iter()
+            .position(|e| {
+                *e == (
+                    "Automations screen · TUI pts/5".to_string(),
+                    "test/Warm: delay ended by hand".to_string(),
+                )
+            })
+            .unwrap_or_else(|| panic!("the request is logged: {entries:?}"));
+        let off = entries
+            .iter()
+            .position(|(_, text)| text == "test/Warm turned off")
+            .unwrap();
+        assert!(ended < off, "the cause comes first: {entries:?}");
+        // Without a frontend (e.g. older ones): the screen only.
+        h.request(Request::PauseAutomations { paused: true })
+            .unwrap();
+        assert_eq!(h.notifications().last().unwrap().source, "Automations");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4487,10 +5362,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(h.rule_states()[0].next_notice, None);
-        h.request(Request::DismissNotification {
-            id: None,
-            level: None,
-        })
+        {
+            let ids = h.notifications().iter().map(|n| n.id).collect();
+            h.request(Request::DismissNotification { ids })
+        }
         .unwrap();
         h.advance(60 * 60_000);
         assert!(open(&h).is_empty());
@@ -4719,12 +5594,14 @@ mod tests {
                 && file.contains("* Automation · Kitchen/Freezer | Freezer warm"),
             "{file}"
         );
-        // D on the main menu at "info": the debug entries stay.
-        h.request(Request::DismissNotification {
-            id: None,
-            level: Some(Level::Info),
-        })
-        .unwrap();
+        // D on the main menu showing error to info: the debug entries stay.
+        let ids = h
+            .notifications()
+            .iter()
+            .filter(|n| n.level <= Level::Info)
+            .map(|n| n.id)
+            .collect();
+        h.request(Request::DismissNotification { ids }).unwrap();
         assert!(h.notifications().iter().all(|n| n.level == Level::Debug));
         assert!(!h.notifications().is_empty());
         let kept = h.notifications().len();
@@ -4968,6 +5845,385 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// A hub with a Shelly 1 (Gen1) and a Shelly Dimmer Gen3 under a
+    /// prefix of its own, both in My devices.
+    fn shelly_hub() -> Hub {
+        let mut h = lamp_hub();
+        h.mqtt("shellies/shelly1-5BA810/relay/0", b"off");
+        h.mqtt("shellies/shelly1-5BA810/online", b"true");
+        h.mqtt(
+            "yttergang/events/rpc",
+            br#"{"src":"shellydimmerg3-dcb4d9c25114","dst":"yttergang/events","method":"NotifyStatus",
+                 "params":{"ts":1.0,"light:0":{"id":0,"output":false,"brightness":40}}}"#,
+        );
+        for (id, name) in [
+            ("shelly:shelly1-5BA810", "Light"),
+            ("shelly:shellydimmerg3-dcb4d9c25114", "Dimmer"),
+        ] {
+            h.request(Request::AddDevice {
+                id: id.into(),
+                name: name.into(),
+                location: Some("Ute".into()),
+            })
+            .unwrap();
+        }
+        h
+    }
+
+    #[test]
+    fn zigbee_devices_can_be_set_before_they_report() {
+        let mut h = hub();
+        h.mqtt(
+            "zigbee2mqtt/bridge/devices",
+            br#"[{"type":"Router","friendly_name":"0x003c84fffe25792b",
+                  "definition":{"vendor":"Philips","model":"8718696449691"}},
+                 {"type":"Router","friendly_name":"garage/lamp",
+                  "definition":{"vendor":"Philips","model":"8718696449691"}}]"#,
+        );
+        // Known only from the device list (e.g. after a restart, with its
+        // values from the history).
+        h.request(Request::SetDeviceValue {
+            device_id: "z2m:0x003c84fffe25792b".into(),
+            key: "state".into(),
+            value: Value::Text("ON".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            published(&mut h),
+            [(
+                "zigbee2mqtt/0x003c84fffe25792b/set".into(),
+                r#"{"state":"ON"}"#.into()
+            )]
+        );
+        // Known from its availability: that topic without /availability.
+        h.mqtt(
+            "zigbee2mqtt/garage/lamp/availability",
+            br#"{"state":"online"}"#,
+        );
+        h.request(Request::SetDeviceValue {
+            device_id: "z2m:garage/lamp".into(),
+            key: "state".into(),
+            value: Value::Text("OFF".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            published(&mut h),
+            [(
+                "zigbee2mqtt/garage/lamp/set".into(),
+                r#"{"state":"OFF"}"#.into()
+            )]
+        );
+    }
+
+    #[test]
+    fn several_values_go_out_in_one_message() {
+        let mut h = shelly_hub();
+        h.use_rules(
+            RuleSet::compile(
+                r#"
+                variable("b", #{ initial: 60 });
+                rule("Dark", #{
+                    inputs: #{ m: value("Hall/Motion", "occupancy"), b: variable("b") },
+                    when: |i| i.m,
+                    control: [ device("Hall/Lamp", #{ state: "ON", brightness: 200, transition: 2000 },
+                                                   #{ state: "OFF" }) ],
+                    send_when_on: [ command("Ute/Dimmer", |i| #{ "light:0.output": true,
+                                        "light:0.brightness": i.b, transition: 1500 }) ],
+                });
+                "#,
+            )
+            .unwrap(),
+        );
+        published(&mut h);
+        h.mqtt("zigbee2mqtt/hall_pir", br#"{"occupancy":true}"#);
+        let sent = published(&mut h);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].0, "zigbee2mqtt/hall_lamp/set");
+        let z2m: serde_json::Value = serde_json::from_str(&sent[0].1).unwrap();
+        assert_eq!(
+            z2m,
+            serde_json::json!({ "state": "ON", "brightness": 200, "transition": 2.0 }),
+            "transition in seconds for Zigbee2MQTT"
+        );
+        assert_eq!(sent[1].0, "yttergang/rpc");
+        let rpc: serde_json::Value = serde_json::from_str(&sent[1].1).unwrap();
+        assert_eq!(
+            rpc["params"],
+            serde_json::json!({ "id": 0, "on": true, "brightness": 60, "transition_duration": 1.5 })
+        );
+        // The log names all the values.
+        let texts: Vec<&str> = h.notifications().iter().map(|n| n.text.as_str()).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Hall/Lamp brightness = 200, state = ON, transition = 2000")),
+            "{texts:?}"
+        );
+        // Off sends only what it says.
+        h.mqtt("zigbee2mqtt/hall_pir", br#"{"occupancy":false}"#);
+        assert_eq!(
+            published(&mut h),
+            [(
+                "zigbee2mqtt/hall_lamp/set".into(),
+                r#"{"state":"OFF"}"#.into()
+            )]
+        );
+        // Options aren't offered by hand, and only go with a value.
+        let controls = h.snapshot().controls;
+        assert!(
+            !controls["shelly:shellydimmerg3-dcb4d9c25114"]
+                .iter()
+                .any(|s| s.key == "transition")
+        );
+        assert!(
+            !controls["z2m:hall_lamp"]
+                .iter()
+                .any(|s| s.key == "transition")
+        );
+        let e = h
+            .request(Request::SetDeviceValue {
+                device_id: "shelly:shellydimmerg3-dcb4d9c25114".into(),
+                key: "transition".into(),
+                value: Value::Number(1000.0),
+            })
+            .unwrap_err();
+        assert!(e.contains("only be given together with a value"), "{e}");
+    }
+
+    #[test]
+    fn shellys_are_controlled_through_their_mappers() {
+        let mut h = shelly_hub();
+        assert!(
+            h.nodes.contains_key("shelly:shellydimmerg3-dcb4d9c25114"),
+            "{:?}",
+            h.nodes.keys()
+        );
+        h.use_rules(
+            RuleSet::compile(
+                r#"
+                rule("Dark", #{
+                    inputs: #{ m: value("Hall/Motion", "occupancy") },
+                    when: |i| i.m,
+                    control: [ device("Ute/Light", "relay/0", "on", "off"),
+                               device("Ute/Dimmer", "light:0.output", true, false) ],
+                    send_when_on: [ command("Ute/Dimmer", "light:0.brightness", |i| 70) ],
+                });
+                "#,
+            )
+            .unwrap(),
+        );
+        published(&mut h);
+        h.mqtt("zigbee2mqtt/hall_pir", br#"{"occupancy":true}"#);
+        let sent = published(&mut h);
+        assert_eq!(
+            sent[0],
+            (
+                "shellies/shelly1-5BA810/relay/0/command".into(),
+                "on".into()
+            )
+        );
+        assert_eq!(sent[1].0, "yttergang/rpc");
+        let rpc: serde_json::Value = serde_json::from_str(&sent[1].1).unwrap();
+        assert_eq!(rpc["method"], "Light.Set");
+        assert_eq!(rpc["params"], serde_json::json!({ "id": 0, "on": true }));
+        let rpc: serde_json::Value = serde_json::from_str(&sent[2].1).unwrap();
+        assert_eq!(
+            rpc["params"],
+            serde_json::json!({ "id": 0, "brightness": 70 })
+        );
+        assert_eq!(sent.len(), 3);
+        // By hand too.
+        h.request(Request::SetDeviceValue {
+            device_id: "shelly:shelly1-5BA810".into(),
+            key: "relay/0".into(),
+            value: Value::Text("off".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            published(&mut h),
+            [(
+                "shellies/shelly1-5BA810/relay/0/command".into(),
+                "off".into()
+            )]
+        );
+        // What can be set: the catalog's writable values, or the mapper's
+        // keys the device has.
+        let controls = h.snapshot().controls;
+        let keys = |id: &str| -> Vec<String> {
+            controls
+                .get(id)
+                .map_or(Vec::new(), |c| c.iter().map(|s| s.key.clone()).collect())
+        };
+        assert_eq!(keys("shelly:shelly1-5BA810"), ["relay/0"]);
+        assert_eq!(
+            keys("shelly:shellydimmerg3-dcb4d9c25114"),
+            ["light:0.output", "light:0.brightness"]
+        );
+        assert!(keys("z2m:hall_lamp").contains(&"brightness".to_string()));
+        let brightness = &controls["shelly:shellydimmerg3-dcb4d9c25114"][1];
+        assert_eq!(
+            (brightness.min, brightness.max),
+            (Some(0.0), Some(100.0)),
+            "from the catalog"
+        );
+        // A key the mapper doesn't set is refused, and so is a device no
+        // mapper is for.
+        let e = h
+            .request(Request::SetDeviceValue {
+                device_id: "shelly:shellydimmerg3-dcb4d9c25114".into(),
+                key: "light:0.apower".into(),
+                value: Value::Number(1.0),
+            })
+            .unwrap_err();
+        assert!(
+            e.contains("its mapper, Shelly Gen2+ (shelly.rhai), sets"),
+            "{e}"
+        );
+        h.mqtt("home/door/contact", b"true");
+        let e = h
+            .request(Request::SetDeviceValue {
+                device_id: "plain:home/door".into(),
+                key: "contact".into(),
+                value: Value::Bool(false),
+            })
+            .unwrap_err();
+        assert!(
+            e.contains("no mapper in scripts/mapper is for plain devices"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn mappers_are_read_from_their_folder() {
+        let dir = std::env::temp_dir().join(format!("smarthome-mappers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = shelly_hub();
+        h.watch_mappers(&dir);
+        let folder = dir.join(MAPPERS_DIR);
+        assert!(folder.join("zigbee2mqtt.rhai").exists() && folder.join("shelly.rhai").exists());
+        assert!(
+            h.snapshot()
+                .automations
+                .mappers
+                .iter()
+                .all(|f| f.error.is_none())
+        );
+        // A mapper of one's own comes first (files by name).
+        std::fs::write(
+            folder.join("a_mine.rhai"),
+            r#"mapper("Mine", #{ protocol: "shelly", models: ["shelly1"],
+                                 command: |d, key, value| publish("mine/" + key, value) });"#,
+        )
+        .unwrap();
+        h.reload_mappers(false);
+        h.request(Request::SetDeviceValue {
+            device_id: "shelly:shelly1-5BA810".into(),
+            key: "relay/0".into(),
+            value: Value::Text("on".into()),
+        })
+        .unwrap();
+        assert_eq!(published(&mut h), [("mine/relay/0".into(), "on".into())]);
+        // A mistake: reported and logged, its last good version stays.
+        std::fs::write(folder.join("a_mine.rhai"), "mapper(").unwrap();
+        // (A new modification time, also on coarse file systems.)
+        let file = std::fs::File::options()
+            .write(true)
+            .open(folder.join("a_mine.rhai"))
+            .unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        h.reload_mappers(false);
+        let files = h.snapshot().automations.mappers;
+        let mine = files.iter().find(|f| f.name == "a_mine.rhai").unwrap();
+        assert!(
+            mine.error
+                .as_deref()
+                .is_some_and(|e| e.ends_with("(its last good version is used)")),
+            "{files:?}"
+        );
+        assert!(
+            h.notifications()
+                .iter()
+                .any(|n| n.source == "Mappers" && n.level == Level::Error)
+        );
+        h.request(Request::SetDeviceValue {
+            device_id: "shelly:shelly1-5BA810".into(),
+            key: "relay/0".into(),
+            value: Value::Text("off".into()),
+        })
+        .unwrap();
+        assert_eq!(published(&mut h), [("mine/relay/0".into(), "off".into())]);
+        // Without the Zigbee2MQTT file, Zigbee2MQTT devices can't be set.
+        std::fs::remove_file(folder.join("zigbee2mqtt.rhai")).unwrap();
+        h.reload_mappers(false);
+        assert!(!h.snapshot().controls.contains_key("z2m:hall_lamp"));
+        let e = h
+            .request(Request::SetDeviceValue {
+                device_id: "z2m:hall_lamp".into(),
+                key: "state".into(),
+                value: Value::Text("ON".into()),
+            })
+            .unwrap_err();
+        assert!(e.contains("no mapper"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worked_out_commands_show_their_function_and_last_value() {
+        let mut h = lamp_hub();
+        let script = r#"
+                rule("Light", #{
+                    inputs: #{ m: value("Hall/Motion", "occupancy") },
+                    when: |i| i.m,
+                    send_when_on: [ command("Hall/Lamp", "brightness", |i| if i.m { 100 + 100 } else { 0 }),
+                                    publish("x/fixed", "on") ],
+                    send_when_off: [ command("Hall/Lamp", "brightness", |i| 1) ],
+                });
+                trigger("Moved", #{
+                    inputs: #{ m: value("Hall/Motion", "occupancy") },
+                    send: [ publish("x/moved", |i, old| `m=${i.m}`) ],
+                });
+                "#;
+        h.use_rules(RuleSet::compile(script).unwrap());
+        let rule = &h.snapshot().automations.rules[0];
+        assert_eq!(
+            rule.sends_on[0].code.as_deref(),
+            Some("|i| if i.m { 100 + 100 } else { 0 }")
+        );
+        assert_eq!(
+            rule.sends_on[0].label(),
+            "Hall/Lamp brightness = (from the script)"
+        );
+        assert_eq!(rule.sends_on[1].label(), "publish x/fixed on");
+        assert_eq!(rule.sends_on[1].code, None);
+        assert_eq!(h.rule_states()[0].sent_on, [None, None]);
+        h.advance(1_000);
+        h.mqtt("zigbee2mqtt/hall_pir", br#"{"occupancy":true}"#);
+        published(&mut h);
+        let s = &h.rule_states()[0];
+        let sent = s.sent_on[0].as_ref().unwrap();
+        assert_eq!(
+            (sent.value.as_deref(), sent.problem.as_deref()),
+            (Some("200"), None)
+        );
+        assert_eq!(s.sent_on[1].as_ref().unwrap().value.as_deref(), Some("on"));
+        assert_eq!(s.sent_off, [None]);
+        let t = &h.trigger_states()[0];
+        assert_eq!(t.sent[0].as_ref().unwrap().value.as_deref(), Some("m=true"));
+        // Paused: worked out, not sent.
+        h.request(Request::PauseAutomations { paused: true })
+            .unwrap();
+        h.mqtt("zigbee2mqtt/hall_pir", br#"{"occupancy":false}"#);
+        let sent = h.rule_states()[0].sent_off[0].clone().unwrap();
+        assert_eq!(sent.value.as_deref(), Some("1"));
+        assert_eq!(sent.problem.as_deref(), Some("paused, not sent"));
+        // Kept on a reload of the same rules.
+        let before = h.rule_states()[0].sent_on.clone();
+        h.use_rules(RuleSet::compile(script).unwrap());
+        assert_eq!(h.rule_states()[0].sent_on, before);
     }
 
     #[test]

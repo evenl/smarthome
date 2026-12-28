@@ -29,8 +29,11 @@ pub enum Target {
 
 /// Keeps connecting to the daemon. Requests sent while disconnected are
 /// dropped (the frontend is told about the disconnect and gives up on them).
+/// `from` names this frontend in the daemon's log (e.g. "TUI pts/5"),
+/// for requests that don't name one themselves.
 pub fn spawn(
     target: Target,
+    from: Option<String>,
 ) -> (
     mpsc::UnboundedSender<ClientMsg>,
     mpsc::Receiver<ClientEvent>,
@@ -42,14 +45,20 @@ pub fn spawn(
             while req_rx.try_recv().is_ok() {}
             let result = match &target {
                 Target::Socket(path) => match daemon::connect(path).await {
-                    Ok(stream) => run(stream, &mut req_rx, &ev_tx).await,
+                    Ok(stream) => run(stream, &mut req_rx, &ev_tx, from.as_deref()).await,
                     Err(e) => Err(anyhow::anyhow!(
                         "no daemon on {} ({e}); start it with `smarthomed`",
                         path.display()
                     )),
                 },
                 Target::InProcess(handle) => {
-                    run(handle.connect_in_process(), &mut req_rx, &ev_tx).await
+                    run(
+                        handle.connect_in_process(),
+                        &mut req_rx,
+                        &ev_tx,
+                        from.as_deref(),
+                    )
+                    .await
                 }
             };
             let reason = match result {
@@ -69,6 +78,7 @@ async fn run<S: AsyncRead + AsyncWrite>(
     stream: S,
     requests: &mut mpsc::UnboundedReceiver<ClientMsg>,
     events: &mpsc::Sender<ClientEvent>,
+    from: Option<&str>,
 ) -> Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
@@ -98,9 +108,12 @@ async fn run<S: AsyncRead + AsyncWrite>(
                 }
             }
             request = requests.recv() => {
-                let Some(request) = request else {
+                let Some(mut request) = request else {
                     return Ok(());
                 };
+                if request.from.is_none() {
+                    request.from = from.map(str::to_string);
+                }
                 let mut line = serde_json::to_vec(&request)?;
                 line.push(b'\n');
                 writer.write_all(&line).await?;

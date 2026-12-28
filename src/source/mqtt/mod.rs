@@ -40,7 +40,7 @@ fn default_port() -> u16 {
     1883
 }
 
-pub(crate) fn default_z2m_base() -> String {
+fn default_z2m_base() -> String {
     "zigbee2mqtt".into()
 }
 
@@ -132,7 +132,10 @@ impl Source for MqttSource {
                         Some(SourceEvent::Status(status))
                     }
                     Ok(Event::Incoming(Packet::Publish(p))) => {
-                        let updates = detectors.translate(&p.topic, &p.payload);
+                        let mut updates = detectors.translate(&p.topic, &p.payload);
+                        for u in &mut updates {
+                            u.retained = p.retain;
+                        }
                         send_all(&client, detectors.outbox());
                         Some(SourceEvent::Received(updates))
                     }

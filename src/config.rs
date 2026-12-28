@@ -8,7 +8,6 @@ use serde::Deserialize;
 
 use crate::log::Level;
 use crate::source::SourceConfig;
-use crate::source::mqtt::{MqttConfig, default_z2m_base};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,9 +15,6 @@ pub struct Config {
     /// Where device data comes from; see `crate::source`.
     #[serde(default, rename = "source")]
     sources: Vec<SourceConfig>,
-    /// Older form of one MQTT source: `[mqtt]` plus `[discovery]`.
-    mqtt: Option<LegacyMqtt>,
-    discovery: Option<LegacyDiscovery>,
     #[serde(default)]
     pub history: HistoryConfig,
     #[serde(default)]
@@ -28,13 +24,41 @@ pub struct Config {
     /// Where home is, for sunrise and sunset in automations.
     pub home: Option<HomeConfig>,
     #[serde(default)]
-    pub batteries: BatteriesConfig,
+    pub monitors: MonitorsConfig,
+    /// `[web]`: the web frontend (`smarthome-web`).
+    #[serde(default)]
+    pub web: WebConfig,
 }
 
-/// `[batteries]`: the battery monitor (off unless turned on).
+/// `[web]`: where `smarthome-web` listens, and the password to log in.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// Address and port, e.g. `0.0.0.0:8080` (all interfaces) or
+    /// `127.0.0.1:8080` (this machine only).
+    #[serde(default = "default_web_listen")]
+    pub listen: String,
+    /// The password's Argon2 hash, from `smarthome-web --hash-password`.
+    pub password_hash: Option<String>,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_web_listen(),
+            password_hash: None,
+        }
+    }
+}
+
+fn default_web_listen() -> String {
+    "0.0.0.0:8080".into()
+}
+
+/// `[monitors]`: the monitors (off unless turned on).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BatteriesConfig {
+pub struct MonitorsConfig {
     #[serde(default)]
     pub enabled: bool,
 }
@@ -57,8 +81,8 @@ pub struct LogConfig {
     /// The least important entries written to the file.
     #[serde(default = "default_file_level")]
     pub file_level: Level,
-    /// The least important notifications the main menu shows at first
-    /// (`l` changes it).
+    /// The least important notifications the main menu shows until levels
+    /// are chosen in its filter (`f`).
     #[serde(default)]
     pub window_level: Level,
     /// The file is moved to `<file>.1` when it is this big.
@@ -146,41 +170,9 @@ impl HistoryConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyMqtt {
-    host: String,
-    port: Option<u16>,
-    client_id: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyDiscovery {
-    zigbee2mqtt_base: Option<String>,
-}
-
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let mut cfg: Config = toml::from_str(text)?;
-        if let Some(old) = cfg.mqtt.take() {
-            let base = cfg.discovery.take().and_then(|d| d.zigbee2mqtt_base);
-            let mqtt = MqttConfig {
-                name: None,
-                host: old.host,
-                port: old.port.unwrap_or(1883),
-                client_id: old.client_id,
-                username: old.username,
-                password: old.password,
-                zigbee2mqtt_base: base.unwrap_or_else(default_z2m_base),
-                detectors: None,
-            };
-            cfg.sources.insert(0, SourceConfig::Mqtt(mqtt));
-        } else if cfg.discovery.is_some() {
-            bail!("[discovery] belongs to [mqtt]; with [[source]] set zigbee2mqtt_base there");
-        }
+        let cfg: Config = toml::from_str(text)?;
         if cfg.sources.is_empty() {
             bail!("no data source configured; add a [[source]] (see smarthome.example.toml)");
         }
@@ -227,6 +219,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::mqtt::MqttConfig;
 
     #[test]
     fn minimal_config_uses_defaults() {
@@ -248,7 +241,7 @@ mod tests {
     #[test]
     fn credentials_are_read() {
         let cfg = Config::parse(
-            "[mqtt]\nhost = \"h\"\nport = 1884\nusername = \"u\"\npassword = \"p\"\n",
+            "[[source]]\ntype = \"mqtt\"\nhost = \"h\"\nport = 1884\nusername = \"u\"\npassword = \"p\"\n",
         )
         .unwrap();
         assert_eq!(mqtt(&cfg).port, 1884);
@@ -260,15 +253,6 @@ mod tests {
         match &cfg.sources()[0] {
             SourceConfig::Mqtt(m) => m,
         }
-    }
-
-    #[test]
-    fn the_older_mqtt_section_still_works() {
-        let cfg = Config::parse("[mqtt]\nhost = \"h\"\n[discovery]\nzigbee2mqtt_base = \"zb\"\n")
-            .unwrap();
-        assert_eq!(cfg.sources().len(), 1);
-        assert_eq!(mqtt(&cfg).host, "h");
-        assert_eq!(mqtt(&cfg).zigbee2mqtt_base, "zb");
     }
 
     #[test]
@@ -299,56 +283,90 @@ mod tests {
 
     #[test]
     fn password_without_username_is_rejected() {
-        assert!(Config::parse("[mqtt]\nhost = \"h\"\npassword = \"p\"\n").is_err());
+        assert!(
+            Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\npassword = \"p\"\n").is_err()
+        );
     }
 
     #[test]
     fn history_backend_is_selectable() {
         let cfg = Config::parse(
-            "[mqtt]\nhost = \"h\"\n[history]\nbackend = \"none\"\nretention_days = 30\n",
+            "[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[history]\nbackend = \"none\"\nretention_days = 30\n",
         )
         .unwrap();
         assert_eq!(cfg.history.backend, HistoryBackend::None);
         assert_eq!(cfg.history.retention().unwrap().as_secs(), 30 * 24 * 3600);
-        assert!(Config::parse("[mqtt]\nhost = \"h\"\n[history]\nbackend = \"mongo\"\n").is_err());
+        assert!(
+            Config::parse(
+                "[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[history]\nbackend = \"mongo\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn the_log_is_configurable() {
-        let c = Config::parse("[mqtt]\nhost = \"h\"\n").unwrap();
+        let c = Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n").unwrap();
         let dir = Path::new("/etc/sh");
         assert_eq!(c.log.file_path(dir), Some(dir.join("notifications.log")));
         assert_eq!(c.log.file_level, Level::Debug);
         assert_eq!(c.log.window_level, Level::Info);
         let c = Config::parse(
-            "[mqtt]\nhost = \"h\"\n[log]\nfile = \"/var/log/sh.log\"\nfile_level = \"trace\"\nwindow_level = \"warn\"\nmax_size_mb = 2\n",
+            "[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[log]\nfile = \"/var/log/sh.log\"\nfile_level = \"trace\"\nwindow_level = \"warn\"\nmax_size_mb = 2\n",
         )
         .unwrap();
         assert_eq!(c.log.file_path(dir), Some("/var/log/sh.log".into()));
         assert_eq!(c.log.file_level, Level::Trace);
         assert_eq!(c.log.window_level, Level::Warn);
         assert_eq!(c.log.max_size_mb, 2);
-        let c = Config::parse("[mqtt]\nhost = \"h\"\n[log]\nfile = \"\"\n").unwrap();
+        let c = Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[log]\nfile = \"\"\n")
+            .unwrap();
         assert_eq!(c.log.file_path(dir), None);
-        assert!(Config::parse("[mqtt]\nhost = \"h\"\n[log]\nfile_level = \"loud\"\n").is_err());
+        assert!(
+            Config::parse(
+                "[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[log]\nfile_level = \"loud\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn the_battery_monitor_is_off_unless_turned_on() {
+    fn the_web_frontend_is_configured_in_web() {
+        let c = Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n").unwrap();
+        assert_eq!(c.web.listen, "0.0.0.0:8080");
+        assert_eq!(c.web.password_hash, None);
+        let c = Config::parse(
+            "[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[web]\nlisten = \"127.0.0.1:9000\"\npassword_hash = \"$argon2id$x\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.web.listen, "127.0.0.1:9000");
+        assert_eq!(c.web.password_hash.as_deref(), Some("$argon2id$x"));
+    }
+
+    #[test]
+    fn monitors_are_off_unless_turned_on() {
         assert!(
-            !Config::parse("[mqtt]\nhost = \"h\"\n")
+            !Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n")
                 .unwrap()
-                .batteries
+                .monitors
                 .enabled
         );
-        let c = Config::parse("[mqtt]\nhost = \"h\"\n[batteries]\nenabled = true\n").unwrap();
-        assert!(c.batteries.enabled);
+        let c = Config::parse(
+            "[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[monitors]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(c.monitors.enabled);
     }
 
     #[test]
     fn home_is_optional_and_checked() {
-        assert_eq!(Config::parse("[mqtt]\nhost = \"h\"\n").unwrap().home, None);
-        let c = Config::parse("[mqtt]\nhost = \"h\"\n[home]\nlatitude = 59.9\nlongitude = 10.7\n")
+        assert_eq!(
+            Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n")
+                .unwrap()
+                .home,
+            None
+        );
+        let c = Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[home]\nlatitude = 59.9\nlongitude = 10.7\n")
             .unwrap();
         assert_eq!(
             c.home,
@@ -358,14 +376,16 @@ mod tests {
             })
         );
         assert!(
-            Config::parse("[mqtt]\nhost = \"h\"\n[home]\nlatitude = 159.9\nlongitude = 10.7\n")
+            Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\n[home]\nlatitude = 159.9\nlongitude = 10.7\n")
                 .is_err()
         );
     }
 
     #[test]
     fn unknown_fields_are_rejected() {
-        assert!(Config::parse("[mqtt]\nhost = \"h\"\nusrname = \"u\"\n").is_err());
+        assert!(
+            Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\nusrname = \"u\"\n").is_err()
+        );
         assert!(
             Config::parse("[[source]]\ntype = \"mqtt\"\nhost = \"h\"\nusrname = \"u\"\n").is_err()
         );

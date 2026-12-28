@@ -3,13 +3,16 @@
 A smarthome controller written in Rust. It collects device data from data
 sources (currently MQTT brokers), discovers devices, and lets you pick the ones to use for automation.
 
-It has two parts, two programs:
+It has these programs:
 
 - **The daemon** (`smarthomed`) does the work: it stays connected to the
   data sources, recognizes devices, keeps My devices and records their history, also
   while no frontend is open.
 - **The TUI** (`smarthome`) is a frontend. It connects to the daemon over a Unix
   socket, shows its state live, and sends it your changes.
+- **The web frontend** (`smarthome-web`) is another frontend, in the browser.
+  It serves the web app itself (no Apache or such) and connects to the daemon
+  like the TUI. See [The web frontend](#the-web-frontend).
 
 ## Setup
 
@@ -42,14 +45,58 @@ soon as it starts. Restarting the daemon is fine; the TUI reconnects.
     journalctl --user -u smarthome -f          # its log
     loginctl enable-linger $USER               # optional: keep it running when logged out
 
+### The web frontend
+
+`smarthome-web` serves the app on `[web] listen` (default `0.0.0.0:8080`, all
+interfaces) behind a password. Make the password's hash, and put the line it
+prints in the `[web]` section of `smarthome.toml`:
+
+    ./target/release/smarthome-web --hash-password   # asks for the password twice
+    # [web]
+    # password_hash = "$argon2id$v=19$..."
+    ./target/release/smarthome-web                   # then open http://<host>:8080
+
+It takes `--config` like the others, and needs the daemon running (it says so on
+the page until the daemon is there, and reconnects). A login lasts 30 days, or
+until `smarthome-web` restarts. It is plain HTTP, meant for the home network:
+don't open the port to the internet.
+
+So far it has:
+
+- **Notifications:** the level and source filter, dismiss and snooze.
+- **Configuration**, with three tabs as in the TUI:
+  - **Available devices:** the discovered devices not added yet (with a
+    filter on ID, type, product, vendor and model), and My devices below.
+    Select one to see its values; add it with a name (the product name is
+    suggested) and a location (chosen from the list; "New location…" lets
+    you type a new one, and "List" goes back to the list).
+  - **My devices:** details, values, and setting values; rename, choose the
+    location ("New location…" makes one), or remove it (asks first).
+  - **Locations:** each location with its devices, and "No location"; add,
+    rename, remove (asks first when it has devices).
+- **Automations:** the rules and triggers by file (foldable), with their
+  state; the selected one's inputs with live values, what it does, its
+  timers and state, and buttons to restart or end a running delay (ending
+  asks first) or its reminder. The variables, set right there: a switch for
+  true/false, a list for an enumeration, −/+ for a number with a step, or a
+  field. Pause and resume, and the files' errors at the top.
+
+The other screens are in the TUI for now. The browser remembers the filter,
+the sort order and what is folded (per browser). What you change by hand is
+logged with the browser's address, e.g. `Automations screen · web
+192.168.86.37`; changes to devices and locations (from any frontend) as debug,
+from `Configuration`, e.g. `Configuration · web 192.168.86.37` "Renamed Lamp
+to Ceiling".
+
 ## Screens
 
-- **Main menu**: Configuration, Battery monitor (when it is on, see below),
+- **Main menu**: Configuration, Monitors (when they are on, see below),
   Automations and Quit; `↑↓`/`Enter` or the entry's number. Below the menu, the **Notifications**
-  panel lists what needs your attention, newest first (low batteries and
+  panel lists what needs your attention, newest first (monitors and
   automation rules that are on). `Tab` moves into it, `d`/`Del` dismisses the selected one, `D`
-  all of them, `z` snoozes an automation's notification for an hour,
-  `Tab`/`Esc` goes back to the menu. Notifications are kept by
+  all of them shown, `z` snoozes an automation's notification for an hour,
+  `Tab`/`Esc` goes back to the menu, `f` filters by level and source (see
+  [The notification log](#the-notification-log)). Notifications are kept by
   the daemon, so every frontend sees the same ones; they are not saved, so
   after a daemon restart the ones that still apply are raised again.
 - **Configuration**: a menu of the screens for setting up devices:
@@ -69,42 +116,86 @@ soon as it starts. Restarting the daemon is fine; the TUI reconnects.
   "Garage") with the devices in each; "No location" lists the rest. `a` add,
   `r`/`Enter` rename, `d`/`Del` remove (devices in it are left without a
   location; with devices in it, press `d` twice).
-- **Battery monitor**: off unless `smarthome.toml` has
+- **Monitors**: notifications when a battery runs low or any value of a
+  device passes a threshold. Off unless `smarthome.toml` has
   ```toml
-  [batteries]
+  [monitors]
   enabled = true
   ```
-  When off, the menu entry is hidden, the daemon doesn't check batteries or
-  notify about them, and `battery_profiles.rhai` isn't read; the monitors you
-  set up are kept in `devices.toml` for when it is turned on again.
-  When on: a bar per monitored value, lowest level first. Sort by clicking a
-  column header (again to reverse), or `s` next column and `S` reverse, as in
-  My devices; monitors without a level (or notify level) stay last. Each
-  monitor is a device of My devices, one of its values (e.g. `battery` or
-  `voltage`) and a battery profile (see below). The daemon turns the value
-  into a percentage with the profile, shown on a bar that is red at the low end,
-  yellow in the middle and green at the high end. `a` add, `e`/`Enter`
-  change, `d`/`Del` remove (press twice). Adding starts with a list of the
-  devices of My devices that aren't monitored yet, showing each one's location
-  and the value it would be monitored by. In the form, `Tab` moves between the
-  fields and `Enter` saves (from any field); `Space` or `↑↓` on the device or
-  profile field opens its list (`↑↓` and `Enter`, or a click, choose); `↑↓` on the value field steps through the
-  device's values (voltage first, then battery: a measured voltage is more
-  reliable than the % some devices report, e.g. Aqara sensors that stay at
-  100 %). The suggested profile is the one other monitors of the same device
-  model and value use; else the one matching the model's range (e.g.
-  "Percent" for a 0–100 `battery`); else the first with the value's unit. Monitors are saved in `devices.toml` and are part of the
-  daemon's state, so other frontends see them too. Removing a device from My
-  devices removes its monitors.
+  When off, the menu entry is
+  hidden, the daemon doesn't check or notify, and `battery_profiles.rhai`
+  isn't read; the monitors you set up are kept in `devices.toml` for when
+  they are turned on again.
 
-  The form's **Notify** field turns on a notification for a monitor: below
-  that level (in %) a notification appears on the main menu. `↑↓` steps by
-  5 % (starting at 20 %), or type a level; empty is off. The Notify column
-  shows the level, in red while the battery is below it. Each drop notifies
-  once: a dismissed notification stays away while the battery stays low. When
-  the level is back at least 5 % above the notify level (battery replaced),
-  the notification is marked as ended (it stays until dismissed), and a new
-  drop notifies again.
+  Each monitor is a value of a device of My devices, of one of two **types**:
+  - **battery**: the value (e.g. `battery` or `voltage`) is turned into a
+    level in % by a battery profile (see below) and shown as a bar, red at
+    the low end, yellow in the middle and green at the high end. It notifies
+    below a level.
+  - **generic**: any value. A number notifies **below** or **above** a
+    threshold (in the value's unit), or when it **is** a value; on/off,
+    enum and text values notify when they **is** a value (e.g. a door that is
+    open, a mode that is `away`).
+
+  The screen has a row per monitor, lowest battery level first: the bar for
+  batteries, the state for generic ones (`ok`, `● notifying` or
+  `● silent 26h`), the value now, **Reported**: how long ago the device
+  last reported anything (e.g. `3m ago`; `not yet` when it hasn't since the
+  daemon started; coloured while silent too long), and when it notifies (`< 20 %`, `> 25 °C`, `is on`), coloured while it
+  does. Sort by clicking a column header (again to reverse), or `s` next
+  column and `S` reverse, as in My devices; monitors without a level (or
+  threshold) stay last. `a` add, `e`/`Enter` change, `d`/`Del` remove (press
+  twice). The same value of a device can only be monitored once.
+
+  In the form, `Tab` moves between the fields and `Enter` saves (from any
+  field):
+  - **Type**: `↑↓` battery or generic. The profile field is only there for
+    battery, the Notify field (below/above/is) only for generic.
+  - **Device**: `Space` or `↑↓` opens the list of My devices, with each one's
+    location and value (`↑↓` and `Enter`, or a click, choose). Adding starts
+    at the first device whose battery isn't monitored yet.
+  - **Value**: `↑↓` steps through the device's values, or type one. Battery
+    monitors offer numbers, voltage first (a measured voltage is more
+    reliable than the % some devices report, e.g. Aqara sensors that stay at
+    100 %); generic ones offer all values.
+  - **Profile** (battery): `Space` or `↑↓` opens the list. The suggested
+    profile is the one other monitors of the same device model and value
+    use; else the one matching the model's range (e.g. "Percent" for a 0–100
+    `battery`); else the first with the value's unit.
+  - **Notify** (generic): `↑↓` below, above or is; values that aren't
+    numbers can only be compared by what they are.
+  - **Threshold**: the level (%) or value to notify at; empty is off. For
+    batteries `↑↓` steps by 5 % (starting at 20 %); for numbers by 1
+    (starting at the value now); for on/off and enum values `↑↓` chooses
+    among them. Or type it.
+  - **Level**: `↑↓` error, warn (the default) or info: the notification's
+    level.
+  - **Margin**: how far back past the threshold the value must be before the
+    notification ends, so a value hovering around it doesn't notify over and
+    over. Default 5 % for batteries (a replaced battery), 0 for others.
+  - **Silent** and its **level**: notify when the device hasn't reported
+    anything for that long, e.g. `30m`, `24h`, `2d` or `1d12h` (`↑↓` steps
+    through 1h, 6h, 12h, 1d, 2d, 7d and off), at its own level (`↑↓` error,
+    warn or info; default warn). Any message from the device with values
+    counts, not only the monitor's value (not all values come in every
+    message); availability (`availability`, `online`, `LWT`), descriptions
+    and retained messages don't, since they don't mean the device sent
+    anything just now. A report ends it. After a daemon restart the time is
+    counted from the start until the device reports: at worst it notifies
+    one period late, never wrongly. It works with or without a threshold;
+    a generic monitor can even leave **Value** at `(any)` (the last entry of
+    `↑↓`) to watch only for the device going quiet (one per device).
+  - **Text**: the notification's text instead of the usual one; `{value}` is
+    replaced by the value (the level in % for batteries).
+
+  A notification appears on the main menu when the condition starts to hold,
+  once: a dismissed one stays away while it holds. When it stops holding
+  (past the margin), the notification is marked as ended (it stays until
+  dismissed), and the next time notifies again. Battery notifications come
+  from "Battery monitor", others from "Monitor". Monitors are saved in
+  `devices.toml` (`[[monitor]]`) and are part of the daemon's state, so other
+  frontends see them too. Removing a device from My devices removes its
+  monitors.
 
   The notifications on the main menu are a log: they stay until you dismiss
   them (`d`, or `D` for all shown), also after what they tell about is over;
@@ -195,18 +286,20 @@ friendly_name = "Motion"
 location = 1
 ```
 
-A location added by hand without an `id` gets the next free one. A
-`devices.toml` from before location IDs (devices naming their location) is
-converted when the daemon starts; the original is kept as `devices.toml.bak`.
+A device also keeps the `vendor` and `model` it reported (filled in by the
+daemon), so it is recognized from the start. A location added by hand needs
+a unique `id`. The daemon checks the file
+when it starts: unknown fields (e.g. from an older version), duplicate
+location IDs or a device in a location that doesn't exist stop it with an
+error.
 
 ## Battery profiles
 
-The profiles the Battery monitor uses are defined in the
+The profiles battery monitors use are defined in the
 [Rhai](https://rhai.rs) script `battery_profiles.rhai` next to the config. The
 daemon creates it with some common profiles (percent, coin cells, AA/AAA,
 Li-ion) the first time it runs, and picks up changes while it runs: edit the
-file and the bars follow. (An old `battery_profiles.toml` is converted into it
-once; the old file is left alone.)
+file and the bars follow.
 
 A profile is either a straight line from the value when empty to the value
 when full, or a script function that turns the value into a percentage, e.g. a
@@ -264,9 +357,6 @@ name = "garage"
 host = "192.168.1.20"
 ```
 
-The older form, `[mqtt]` with `host = ...` (plus `[discovery]`), still works
-as a single MQTT source.
-
 ### Adding a source type
 
 A source turns what it receives into neutral updates ("device X reported these
@@ -307,11 +397,7 @@ detectors = ["zigbee2mqtt", "shelly", "plain"]
 Without the `shelly` detector, Shelly topics become plain devices.
 
 Both are saved with each device in `devices.toml` (`protocol`, and `source` by
-its name) and shown in its details. A `devices.toml` from before (`backend`,
-`generic`, IDs starting with `mqtt:`, Shellys as `plain:shellies/...`) is
-converted when the daemon starts, its battery monitors included; the original
-is kept as `devices.toml.bak`. History recorded under an old ID stays in the
-database but isn't shown.
+its name) and shown in its details.
 
 Payloads become key/value pairs: JSON is flattened (`ENERGY.Power`, `POWER[0]`),
 plain payloads are stored under the rest of the topic (`relay/0 = on`).
@@ -499,6 +585,11 @@ The daemon picks up where it was:
   A device's next message replaces them. Values that aren't recorded (see
   [History](#history)) and devices not in My devices aren't, so they come back only when
   reported. Without a history (`[history] enabled = false`) nothing is restored.
+  Each device of My devices is recognized at once by the vendor and model it
+  last reported (saved in `devices.toml`), so restored values have their
+  units and types before its source reports them again. Monitors don't check
+  a restored value against their threshold (it may be old): only a value
+  reported since the start notifies.
   Triggers don't fire on restored values: they aren't new messages.
 - **Rules and triggers:** their states are kept in `automation_state.toml`
   (next to the config): on or off, running delays, the next reminder, and how
@@ -517,17 +608,27 @@ The notifications are a log with levels, most important first:
 | Level | What |
 |---|---|
 | `error` | Mistakes: a rule or trigger that can't run (and why), an automation file with an error |
-| `warn` | Low batteries |
-| `info` | Notifications from rules and triggers (`notify`), unless they give another `level` |
-| `debug` | What the automations did: a rule turning on or off, a trigger firing, a variable changing (with the device behind it) |
+| `warn` | Low batteries; monitors, unless they give another level |
+| `info` | Notifications from rules and triggers (`notify`), unless they give another `level`; timers reset by hand, automations paused or resumed |
+| `debug` | What the automations did: a rule turning on or off, a trigger firing, a variable changing (with the device behind it); variables and device values set by hand; devices and locations added, renamed, moved or removed |
 | `trace` | Every time a rule or trigger is worked out, with its input values. A lot: only made when `file_level` or `window_level` is `trace` |
+
+Changes made by hand name the frontend that made them after the screen, e.g.
+`Automations screen · TUI pts/5` (the TUI's terminal) or
+`My devices · web 192.168.86.37` (the browser's address).
 
 A rule or trigger chooses the level of its own notification with
 `level: "warn"` (any of the five; default `info`).
 
-On the main menu, `l` changes the least important level shown (info, debug,
-trace, then errors only, warn, …); the title says which. `D` dismisses the
-notifications shown, not those of levels hidden.
+On the main menu, `f` opens the **filter**: a box per level, then one per
+kind of source (`Monitor`, `Battery monitor`, `Automation`, `My devices`, …;
+`Automation · Hall/Motion` counts as `Automation`), each with how many
+notifications it has. `↑↓` and `Space` (or a click) tick and untick, `1`–`5`
+tick the levels directly, `a` ticks all, `Esc`/`Enter`/`f` closes. The
+panel's title says what is shown, e.g. `error, warn, debug · 1 source
+hidden`. Until levels are chosen, it shows error down to `window_level`; the
+choice is remembered in `tui_state.toml`. `D` dismisses the notifications
+shown, not those filtered out.
 
 The log is also written to a file, one line each, and a line when one ends
 or is dismissed:
@@ -654,8 +755,13 @@ rule("Door opened while away", #{
   - `r` on a rule (Automations screen) starts its running delay over; with
     no delay running, it starts the reminder (repeat or snooze) over.
   - `c` ends the running delay now, so the rule follows its condition at once
-    (e.g. turns off without waiting for `delay_off`); with no delay running,
-    it stops the reminders until the rule turns off.
+    (e.g. turns off without waiting for `delay_off`). It asks first: `y` ends
+    it, any other key (or a click) keeps it, so a stray key can't switch a
+    light. With no delay running, it stops the reminders until the rule turns
+    off (without asking).
+
+  Both are logged at `info`, naming the frontend, e.g.
+  `Automations screen · TUI pts/5 | bad_1etg/Light: delay ended by hand`.
   - `z` on an automation's notification (main menu) snoozes it: it goes away
     and comes back in an hour if the rule is still on, without repeats in
     between.
@@ -856,42 +962,123 @@ trigger("Fan button", #{
 
 - **`control`** lists `device(device, key, on, off)`: the value the rule sets
   when it turns on and when it turns off. Leave `off` out to send only on.
+  To set several values together, give maps instead:
+  `device("Bad/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })`.
+  The mapper then makes one message of them, so the light goes straight to
+  its brightness, with its transition.
 - **`send_when_on`, `send_when_off`** (rules) and **`send`** (triggers) list
   commands. A value may be a function of the inputs, as `notify`:
   `command("Hall/Lamp", "brightness", |i| i.level * 2)`.
-- **`command(device, key, value)`** sets a Zigbee2MQTT device's value: it
-  publishes `{"key": value}` to `zigbee2mqtt/<name>/set`. The device has to
-  have been seen. If the catalog knows the device, it checks that the key can
-  be set and refuses read-only values with an error.
+- **`command(device, key, value)`** sets a device's value;
+  **`command(device, values)`** sets several together, from a map or a
+  function giving one:
+  `command("Yttergang/Dimmer", |i| #{ "light:0.output": true, "light:0.brightness": i.b, transition: i.t })`.
+  The device's
+  [mapper](#mappers) makes the MQTT message: for Zigbee2MQTT `{"key": value}`
+  to `zigbee2mqtt/<name>/set`, for a Shelly 1 `on` to
+  `shellies/<name>/relay/0/command`, and so on. The device has to have been
+  seen. A key the mapper (or, if it lists none, the catalog) says can't be set
+  is refused with an error, as is a device no mapper is for.
 - **`publish(topic, payload)`** publishes any MQTT message (not retained), for
-  devices that aren't Zigbee2MQTT, e.g. Tasmota or Shelly. A map payload is
-  sent as JSON.
+  devices no mapper knows. A map payload is sent as JSON.
 - Commands go out only when a rule turns on or off (or a trigger fires). A
   device that is switched by hand afterwards is left alone. The diagram on the
   Automations screen shows what the rule wants next to the device's value:
   green when they agree, yellow with `(now …)` when they don't.
 - Each command is logged as debug ("Hall light sent Hallway/Lamp state = ON").
   A command that can't be sent is logged as an error.
+- A value given by a function shows on the Automations screens as the last
+  value sent, e.g. `Hallway/Lamp brightness = 200 (when on, from the script,
+  sent 21:04)`. Until the rule acts it reads "not sent yet". A value worked
+  out while paused says "paused, not sent". The last values are kept across a
+  reload of the scripts while the rule keeps the same commands, but not across
+  a restart of the daemon. In the web frontend, hover over the value to see
+  its function as written in the script.
 - **Pausing:** `p` on the Automations screen pauses all automations. Rules and
   triggers are still worked out and logged, but their commands aren't sent:
   the log says "paused, didn't send …". `p` again resumes them. The pause is
   for the daemon as a whole and lasts until the daemon restarts.
-- **By hand:** `c` on My devices lists the values the catalog says can be set,
-  with their current value. Enter switches an on/off value; for other values
+- **By hand:** `c` on My devices lists the values that can be set (through the
+  device's mapper), with their current value. Enter switches an on/off value; for other values
   Enter opens a field (type a number or text, or choose with ←→ for a list),
   and Enter again sends it. This works while paused too.
+
+### Mappers
+
+Mappers turn "set these values of this device" into the MQTT messages the
+device understands. `device(...)` and `command(...)` in rules and triggers,
+and setting values by hand in My devices (TUI and web), go through them. They
+are Rhai scripts in `scripts/mapper/`: when the folder doesn't exist the
+daemon creates it with `zigbee2mqtt.rhai` and `shelly.rhai`. Without a mapper
+for them, Zigbee2MQTT devices can't be controlled either, so keep that file
+(or one of your own for them). Changes are picked up while the daemon runs; a
+file with a mistake is shown at the top of the Automations screen (as
+`mapper/<file>`) and logged, and its last good version stays in use.
+
+```rust
+mapper("Shelly Gen1 relay", #{
+    protocol: "shelly",
+    models:   ["shelly1", "shelly1pm", "shellyswitch25", "shellyplug*"],
+    command:  |d, key, value| publish(`${d.prefix}/${key}/command`, if value == true || value == "on" { "on" } else { "off" }),
+});
+```
+
+- **`protocol`** (`zigbee2mqtt`, `shelly`, `tasmota` or `plain`) and
+  **`models`** say which devices it is for; give one or both. A model is as
+  the device reports it (a Shelly's `shellydimmer2`, a Zigbee device's
+  definition model); `*` stands for any text, e.g. `"shellyplus*"`. Files are
+  read by name and the first mapper that fits a device is used, so a file
+  named e.g. `a_mine.rhai` comes before the starter ones.
+- **`command`** gets `d`, `key` and `value` and gives `publish(topic, payload)`
+  or a list of them; when several values are set together it is called for
+  each. A map payload is sent as JSON; whole numbers go out as `200`, not
+  `200.0`. `throw "..."` refuses with that message.
+- **`set`**, instead of `command`, gets `d` and `values`, a map of all the
+  values set together (one entry when only one is), so it can make one
+  message of them.
+  - `d` has `id`, `name` (as discovered), `protocol`, `model`, `vendor`,
+    `topics`, `values` (the device's values now) and `prefix`: the topic its
+    messages are under. That is a Zigbee2MQTT device's own topic
+    (`zigbee2mqtt/hall_lamp`), a Gen1 Shelly's `shellies/<name>`, a Gen2+
+    Shelly's topic prefix, else what its topics have in common.
+- **`keys`** (optional) lists the keys it can set. My devices offers those
+  the device has (or its catalog entry lists), typed by the catalog when it
+  knows them. Without `keys`, the values the catalog marks writable can be
+  set.
+- **`options`** (optional, with `set`) lists keys that aren't values of the
+  device but go with the others, such as `transition`. They are taken only
+  together with a value to set, My devices doesn't offer them, and the
+  Automations diagram doesn't compare them with what the device reports. In
+  the starter mappers `transition` is in milliseconds: the Zigbee2MQTT one
+  sends it in seconds, as Zigbee2MQTT wants.
+- The starter `shelly.rhai` covers Gen1 relays (`relay/<n>`), Gen1 dimmers
+  (`light/0`, `brightness`, `transition`, together as one message to
+  `light/0/set`) and Gen2+ devices (`switch:<n>.output`, `light:<n>.output`,
+  `light:<n>.brightness`, `transition`, through the `Switch.Set` and
+  `Light.Set` RPC calls on `<prefix>/rpc`, one per component).
+- The daemon writes the starter files only when the folder doesn't exist. To
+  get newer ones, move yours away (or delete them) and restart the daemon, or
+  copy them from `src/mappers/` in the source. So a rule can say
+  `device("Ute/Lys", "relay/0", "on", "off")` for a Shelly 1, and
+  `device("Yttergang/Dimmer", "light:0.output", true, false)` for a Shelly
+  Dimmer Gen3, and the Automations diagram compares what the rule wants with
+  what the device reports, as for Zigbee2MQTT.
 
 ## Code layout
 
 - Business logic (no UI): `hub.rs` (nodes, My devices, history queries),
   `source/` (data sources; `source/mqtt/` is the MQTT one), `payload.rs`,
-  `catalog.rs`, `model.rs`, `history/`, `store.rs`, `battery.rs` (battery
-  monitors and profile scripts; `battery_profiles.rhai` there is the starter
-  file), `automation.rs` (automation rules: each file compiled on its own, then linked;
-  starter file `automations.rhai`, written as `examples.rhai`).
+  `catalog.rs`, `model.rs`, `history/`, `store.rs`, `monitor.rs` (monitors:
+  conditions and margins), `battery.rs` (battery profile scripts;
+  `battery_profiles.rhai` there is the starter file), `automation.rs` (automation rules: each file compiled on its own, then linked;
+  starter file `automations.rhai`, written as `examples.rhai`), `mapper.rs`
+  (mapper scripts; the starter ones in `mappers/`).
 - `daemon.rs` runs the hub and serves frontends; `protocol.rs` defines the
   messages; `client.rs` is the frontend's side of the connection.
 - The TUI: `app.rs` (state and keys) and `ui/` (drawing).
+- The web frontend: `web/mod.rs` (the HTTP server, login, and a WebSocket per
+  browser that passes the protocol's messages on) and `web/static/` (the page,
+  plain JavaScript without a build step, built into the binary).
 
 The protocol is one JSON object per line over the socket. A frontend asks for a
 snapshot of the state, then receives every change as an event; changes and

@@ -19,7 +19,6 @@ pub enum Protocol {
     /// Shelly devices (`shellies/<model>-<id>/...`, `<model>-<id>/...`).
     Shelly,
     /// Any other topics: the device is the first two topic levels.
-    #[serde(alias = "generic")]
     Plain,
 }
 
@@ -74,6 +73,9 @@ pub struct Property {
     pub topic: String,
     /// Unix time in ms.
     pub updated_at: i64,
+    /// Read back from the history at start, not reported since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +90,10 @@ pub struct Node {
     pub topics: BTreeSet<String>,
     /// Unix time in ms.
     pub last_seen: i64,
+    /// When the device last sent values itself (unix ms): not availability,
+    /// descriptions or retained messages. `None` until it does after start.
+    #[serde(default)]
+    pub last_report: Option<i64>,
     /// `None` when the device has not reported availability.
     pub online: Option<bool>,
     /// Static information such as model and vendor.
@@ -106,6 +112,7 @@ impl Node {
             source: String::new(),
             topics: BTreeSet::new(),
             last_seen: crate::history::now_ms(),
+            last_report: None,
             online: None,
             info: BTreeMap::new(),
             properties: BTreeMap::new(),
@@ -120,6 +127,7 @@ impl Node {
                 value,
                 topic: topic.to_string(),
                 updated_at: now,
+                restored: false,
             },
         );
     }

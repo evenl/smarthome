@@ -1,5 +1,6 @@
-//! Battery monitors: a device's value (e.g. `battery` or `voltage`) mapped
-//! onto 0–100 % by a battery profile. Profiles are defined in the Rhai
+//! Battery profiles, for battery monitors (see [`crate::monitor`]): a
+//! device's value (e.g. `battery` or `voltage`) mapped onto 0–100 % by a
+//! battery profile. Profiles are defined in the Rhai
 //! script `battery_profiles.rhai`: a straight line between the empty and
 //! full values, or a script function (e.g. a discharge curve).
 
@@ -10,21 +11,6 @@ use rhai::{AST, Array, Dynamic, Engine, FnPtr, Map};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, Value};
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BatteryMonitor {
-    /// A device of My devices.
-    pub device_id: String,
-    /// The value to watch, e.g. `battery` or `voltage`.
-    pub key: String,
-    /// The name of its battery profile. (Empty for monitors saved before
-    /// profiles existed: they need one chosen.)
-    #[serde(default)]
-    pub profile: String,
-    /// Notify when the level falls below this % (`None`: don't).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notify_below: Option<f64>,
-}
 
 /// What a frontend knows about a profile: its name and description. The
 /// level itself is worked out by the daemon.
@@ -347,47 +333,6 @@ pub fn find<'a>(profiles: &'a [BatteryProfile], name: &str) -> Option<&'a Batter
         .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
 
-/// The profiles of an old `battery_profiles.toml` (min and max per profile)
-/// as a profiles script.
-pub fn convert_toml(text: &str) -> Result<String, String> {
-    #[derive(Deserialize)]
-    struct Old {
-        name: String,
-        description: Option<String>,
-        unit: Option<String>,
-        min: f64,
-        max: f64,
-    }
-    #[derive(Deserialize)]
-    struct OldFile {
-        #[serde(default)]
-        profile: Vec<Old>,
-    }
-    let file: OldFile = toml::from_str(text).map_err(|e| e.message().to_string())?;
-    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    let mut out = String::from(
-        "// Battery profiles for the Battery monitor, converted from\n\
-         // battery_profiles.toml. See the README (Battery profiles) for what a\n\
-         // profile can contain, e.g. a discharge curve:\n\
-         //     percent: |mv| curve(mv, [[2500, 0], [2900, 60], [3000, 100]]),\n",
-    );
-    for p in file.profile {
-        out.push_str(&format!("\nprofile({}, #{{\n", quote(p.name.trim())));
-        if let Some(unit) = &p.unit {
-            out.push_str(&format!("    unit: {},\n", quote(unit)));
-        }
-        if let Some(description) = &p.description {
-            out.push_str(&format!("    description: {},\n", quote(description)));
-        }
-        out.push_str(&format!(
-            "    empty: {},\n    full: {},\n}});\n",
-            Value::Number(p.min),
-            Value::Number(p.max)
-        ));
-    }
-    Ok(out)
-}
-
 /// Which third of the range a level is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -405,23 +350,6 @@ impl Level {
         } else {
             Level::High
         }
-    }
-}
-
-impl BatteryMonitor {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.key.trim().is_empty() {
-            return Err("Choose the value to monitor".into());
-        }
-        if self.profile.trim().is_empty() {
-            return Err("Choose a battery profile".into());
-        }
-        if let Some(t) = self.notify_below
-            && !(t > 0.0 && t < 100.0)
-        {
-            return Err("Notify below must be a level from 1 to 99 %".into());
-        }
-        Ok(())
     }
 }
 
@@ -594,64 +522,6 @@ mod tests {
         assert!(err("profile(\"A\", #{").contains("line"), "says where");
         assert!(err("loop {}").contains("operations"));
         assert!(ProfileSet::compile("").unwrap().profiles().is_empty());
-    }
-
-    #[test]
-    fn old_profile_files_are_converted() {
-        let old = r#"
-            [[profile]]
-            name = "Percent"
-            unit = "%"
-            description = "Say \"hi\""
-            min = 0
-            max = 100
-
-            [[profile]]
-            name = "Li-ion (V)"
-            min = 3.3
-            max = 4.2
-        "#;
-        let set = ProfileSet::compile(&convert_toml(old).unwrap()).unwrap();
-        let profiles = set.profiles();
-        assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[0].description.as_deref(), Some("Say \"hi\""));
-        assert_eq!(profiles[0].unit.as_deref(), Some("%"));
-        assert_eq!(profiles[1].range().unwrap(), "3.3 – 4.2");
-        assert!(convert_toml("[[profile]]\nname = 1").is_err());
-    }
-
-    #[test]
-    fn monitors_need_a_value_and_a_profile() {
-        let m = BatteryMonitor {
-            device_id: "d".into(),
-            key: "voltage".into(),
-            profile: "Coin".into(),
-            notify_below: Some(20.0),
-        };
-        assert!(m.validate().is_ok());
-        for bad in [0.0, 100.0, f64::NAN] {
-            let m = BatteryMonitor {
-                notify_below: Some(bad),
-                ..m.clone()
-            };
-            assert!(m.validate().unwrap_err().contains("Notify"));
-        }
-        assert!(
-            BatteryMonitor {
-                key: " ".into(),
-                ..m.clone()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            BatteryMonitor {
-                profile: "".into(),
-                ..m
-            }
-            .validate()
-            .is_err()
-        );
     }
 
     #[test]

@@ -10,7 +10,8 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use crate::app::{App, Target};
 use crate::app::{AutomationEntry, VariableEntry};
 use crate::automation::{
-    InputSource, RuleInfo, RuleInput, RuleState, RuleStatus, TriggerInfo, duration_text,
+    InputSource, RuleInfo, RuleInput, RuleState, RuleStatus, SendInfo, Sent, TriggerInfo,
+    duration_text, values_text,
 };
 use crate::node::Value;
 
@@ -143,11 +144,18 @@ fn problems(app: &App) -> Vec<Line<'static>> {
     if let Some(e) = &app.automations.error {
         lines.push(Line::styled(format!("Automations: {e}"), Color::Red));
     }
+    // The automation files' mistakes, then the mapper files'.
     let bad: Vec<_> = app
         .automations
         .files
         .iter()
         .filter_map(|f| Some((f.name.clone(), f.error.clone()?)))
+        .chain(
+            app.automations
+                .mappers
+                .iter()
+                .filter_map(|f| Some((format!("mapper/{}", f.name), f.error.clone()?))),
+        )
         .collect();
     for (i, (name, error)) in bad.iter().enumerate() {
         if lines.len() + 1 == MAX_PROBLEM_LINES && i + 1 < bad.len() {
@@ -167,11 +175,6 @@ fn problems(app: &App) -> Vec<Line<'static>> {
                 Style::new().fg(Color::Yellow).bold(),
             ),
         );
-    }
-    if let Some(n) = &app.automations.notice
-        && lines.len() < MAX_PROBLEM_LINES
-    {
-        lines.push(Line::styled(n.clone(), Color::Yellow));
     }
     lines
 }
@@ -609,6 +612,42 @@ fn draw_variables(f: &mut Frame, area: Rect, app: &App) {
 }
 
 /// The values of an enumeration variable to choose from, over the screen.
+/// "End the delay of Light?": asked before `c` ends a running delay.
+pub fn draw_confirm_timer(f: &mut Frame, app: &App) {
+    let Some(rule) = &app.confirm_timer else {
+        return;
+    };
+    let info = app.automations.rules.iter().find(|r| &r.name == rule);
+    let short = info.map_or(rule.as_str(), |r| r.short.as_str());
+    let what = match app.rule_state(rule).map(|s| s.status) {
+        Some(RuleStatus::On) => format!("{short} turns off now."),
+        _ => format!("{short} turns on now."),
+    };
+    let lines = vec![
+        Line::from(format!("End the delay of {short}?")).bold(),
+        Line::from(what),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("y", Style::new().fg(Color::Yellow).bold()),
+            Span::raw(" ends it · any other key keeps it").dim(),
+        ]),
+    ];
+    let width = lines.iter().map(Line::width).max().unwrap_or(0).max(30) as u16 + 4;
+    let [area] = Layout::vertical([Constraint::Length(lines.len() as u16 + 2)])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(f.area());
+    let [area] = Layout::horizontal([Constraint::Length(width.min(f.area().width))])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(area);
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            super::block(" Timer ".into(), true).padding(ratatui::widgets::Padding::horizontal(1)),
+        ),
+        area,
+    );
+}
+
 pub fn draw_choices(f: &mut Frame, app: &App) {
     let (Some(values), Some(index)) = (app.variable_choices(), app.variable_choice) else {
         return;
@@ -751,27 +790,75 @@ fn draw_rule(f: &mut Frame, area: Rect, app: &App, index: usize) {
         ]));
     }
     for control in &rule.controls {
-        let mut text = format!("{} {}:", control.device, control.key);
-        if let Some(v) = &control.on {
-            text.push_str(&format!(" {v} when on"));
+        let mut parts = Vec::new();
+        if !control.on.is_empty() {
+            parts.push(format!("{} when on", values_text(&control.on)));
         }
-        if let Some(v) = &control.off {
-            text.push_str(&format!(", {v} when off"));
+        if !control.off.is_empty() {
+            parts.push(format!("{} when off", values_text(&control.off)));
         }
-        if let Some(now) = app.device_value(&control.device, &control.key) {
-            text.push_str(&format!(" (now {now})"));
+        let mut keys: Vec<&String> = control
+            .on
+            .iter()
+            .chain(&control.off)
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort();
+        keys.dedup();
+        // One key: "Hall/Lamp state: ON when on, OFF when off (now OFF)".
+        let single = keys.len() == 1 && control.on.len() <= 1 && control.off.len() <= 1;
+        let mut text = if single {
+            let mut text = format!("{} {}:", control.device, keys[0]);
+            if let [(_, v)] = control.on.as_slice() {
+                text.push_str(&format!(" {v} when on"));
+            }
+            if let [(_, v)] = control.off.as_slice() {
+                text.push_str(&format!(", {v} when off"));
+            }
+            text
+        } else {
+            format!("{}: {}", control.device, parts.join("; "))
+        };
+        let now: Vec<String> = keys
+            .iter()
+            .filter(|k| app.is_device_value(&control.device, k))
+            .filter_map(|k| {
+                let v = app.device_value(&control.device, k)?;
+                Some(if single {
+                    v.to_string()
+                } else {
+                    format!("{k} = {v}")
+                })
+            })
+            .collect();
+        if !now.is_empty() {
+            text.push_str(&format!(" (now {})", now.join(", ")));
         }
         lines.push(Line::from(vec![
             Span::raw("Controls").dim(),
             Span::raw(format!(" {text}")),
         ]));
     }
-    for (sends, when) in [(&rule.sends_on, "when on"), (&rule.sends_off, "when off")] {
-        if !sends.is_empty() {
-            lines.push(Line::from(vec![
-                Span::raw("Sends   ").dim(),
-                Span::raw(format!("{} ({when})", sends.join(" · "))),
-            ]));
+    let none = Vec::new();
+    for (sends, sent, when) in [
+        (
+            &rule.sends_on,
+            state.map_or(&none, |s| &s.sent_on),
+            "when on",
+        ),
+        (
+            &rule.sends_off,
+            state.map_or(&none, |s| &s.sent_off),
+            "when off",
+        ),
+    ] {
+        for (n, send) in sends.iter().enumerate() {
+            lines.push(Line::from(
+                [Span::raw("Sends   ").dim()]
+                    .into_iter()
+                    .chain(send_spans(send, sent.get(n), when))
+                    .collect::<Vec<_>>(),
+            ));
         }
     }
     let timers = timers(rule);
@@ -874,9 +961,19 @@ fn draw_trigger(f: &mut Frame, area: Rect, app: &App, index: usize) {
         does.push(format!("restarts {}", restart_names(app, trigger)));
     }
     if !trigger.sends.is_empty() {
-        does.push(format!("sends {}", trigger.sends.join(", ")));
+        does.push("sends".into());
     }
     lines.push(row("Does", Span::raw(does.join(" · "))));
+    let none = Vec::new();
+    let sent = state.map_or(&none, |s| &s.sent);
+    for (n, send) in trigger.sends.iter().enumerate() {
+        lines.push(Line::from(
+            [Span::raw("Sends   ").dim()]
+                .into_iter()
+                .chain(send_spans(send, sent.get(n), "when it fires"))
+                .collect::<Vec<_>>(),
+        ));
+    }
     match state {
         Some(s) => {
             let fired = match s.fired {
@@ -904,6 +1001,53 @@ fn draw_trigger(f: &mut Frame, area: Rect, app: &App, index: usize) {
         Paragraph::new(lines).block(super::block(title, false)),
         area,
     );
+}
+
+/// A command of a rule or trigger in its details, e.g. "Hall/Lamp
+/// brightness = 160" and "(when on, from the script, sent 21:04)".
+fn send_spans(send: &SendInfo, sent: Option<&Option<Sent>>, when: &str) -> Vec<Span<'static>> {
+    if let Some(value) = &send.value {
+        return vec![
+            Span::raw(format!("{} {value}", send.target)),
+            Span::raw(format!(" ({when})")).dim(),
+        ];
+    }
+    let Some(Some(sent)) = sent else {
+        return vec![
+            Span::raw(send.target.clone()),
+            Span::raw(format!(" ({when}, from the script, not sent yet)")).dim(),
+        ];
+    };
+    let at = super::menu::when(sent.at);
+    let mut spans = vec![Span::raw(send.target.clone())];
+    if let Some(v) = &sent.value {
+        spans.push(Span::raw(format!(" {v}")));
+    }
+    match &sent.problem {
+        None => spans.push(Span::raw(format!(" ({when}, from the script, sent {at})")).dim()),
+        Some(p) => {
+            spans.push(Span::raw(format!(" ({when}, from the script, {at}: ")).dim());
+            let color = if sent.value.is_some() && p.starts_with("paused") {
+                Color::Yellow
+            } else {
+                Color::Red
+            };
+            spans.push(Span::styled(p.clone(), color));
+            spans.push(Span::raw(")").dim());
+        }
+    }
+    spans
+}
+
+/// A command in a diagram: its last value if it is worked out by the
+/// script, e.g. "Hall/Lamp brightness = 160".
+fn send_short(send: &SendInfo, sent: Option<&Option<Sent>>) -> String {
+    match sent {
+        Some(Some(Sent { value: Some(v), .. })) if send.value.is_none() => {
+            format!("{} {v}", send.target)
+        }
+        _ => send.label(),
+    }
 }
 
 /// The diagram of trigger `index`: its inputs into it, and what it does.
@@ -944,7 +1088,14 @@ fn trigger_diagram(app: &App, index: usize) -> Block {
         does.push(format!("restart {}", restart_names(app, trigger)));
     }
     if !trigger.sends.is_empty() {
-        does.push(format!("send {}", trigger.sends.join(", ")));
+        let sent = state.map_or(&[][..], |s| &s.sent[..]);
+        let sends: Vec<_> = trigger
+            .sends
+            .iter()
+            .enumerate()
+            .map(|(n, send)| send_short(send, sent.get(n)))
+            .collect();
+        does.push(format!("send {}", sends.join(", ")));
     }
     let spans = &mut block.lines[block.out];
     spans.push(Span::styled(" ──▶ ", color));
@@ -1162,22 +1313,43 @@ fn diagram(app: &App, index: usize) -> Block {
     let on = state.is_some_and(|s| s.status == RuleStatus::On);
     for control in &rules[index].controls {
         let want = if on { &control.on } else { &control.off };
-        let Some(want) = want else { continue };
-        let now = app.device_value(&control.device, &control.key);
-        let color = if now == Some(want) {
+        if want.is_empty() {
+            continue;
+        }
+        // Compared: the values it wants that are values of the device (not
+        // e.g. transition).
+        let differ: Vec<String> = want
+            .iter()
+            .filter(|(k, _)| app.is_device_value(&control.device, k))
+            .filter_map(|(k, v)| {
+                let now = app.device_value(&control.device, k);
+                (now != Some(v)).then(|| {
+                    let now = now.map_or("no value".into(), |v| v.to_string());
+                    if want.len() == 1 {
+                        now
+                    } else {
+                        format!("{k} {now}")
+                    }
+                })
+            })
+            .collect();
+        let color = if differ.is_empty() {
             Color::Green
         } else {
             Color::Yellow
         };
         let spans = &mut block.lines[block.out];
         spans.push(Span::styled(" ──▶ ", color));
-        spans.push(Span::styled(
-            format!("{} {} {want}", control.device, control.key),
-            color,
-        ));
-        if now != Some(want) {
-            let now = now.map_or("no value".into(), |v| v.to_string());
-            spans.push(Span::styled(format!(" (now {now})"), Color::DarkGray));
+        let wanted = match want.as_slice() {
+            [(k, v)] => format!("{k} {v}"),
+            _ => values_text(want),
+        };
+        spans.push(Span::styled(format!("{} {wanted}", control.device), color));
+        if !differ.is_empty() {
+            spans.push(Span::styled(
+                format!(" (now {})", differ.join(", ")),
+                Color::DarkGray,
+            ));
         }
     }
     block.width = block.lines.iter().map(|l| width(l)).max().unwrap_or(0);
@@ -1459,7 +1631,20 @@ mod tests {
             t.app.notice.as_deref(),
             Some("Restarted the delay of test/Door open long")
         );
+        // Ending a running delay is asked first; any other key keeps it.
         t.key(KeyCode::Char('c'));
+        let screen = t.render(140, 24);
+        assert!(
+            screen.contains("End the delay of Door open long?"),
+            "{screen}"
+        );
+        assert!(screen.contains("Door open long turns on now."), "{screen}");
+        t.key(KeyCode::Char('x'));
+        assert_eq!(t.app.notice.as_deref(), Some("The delay keeps running"));
+        assert!(!t.render(140, 24).contains("End the delay"));
+        assert!(t.render(140, 24).contains("[ Door open long ] ○ off"));
+        t.key(KeyCode::Char('c'));
+        t.key(KeyCode::Char('y'));
         assert_eq!(
             t.app.notice.as_deref(),
             Some("Ended the delay of test/Door open long")
@@ -1469,6 +1654,39 @@ mod tests {
         assert_eq!(
             t.app.notice.as_deref(),
             Some("test/Door open long has no timer running")
+        );
+    }
+
+    #[test]
+    fn worked_out_commands_show_their_last_value() {
+        let mut t = harness();
+        t.hub.use_rules(
+            RuleSet::compile(
+                r#"
+                rule("Back door", #{
+                    inputs: #{ back: value("Back door", "contact") },
+                    when: |i| !i.back,
+                    send_when_on: [ publish("x/back", |i| `back=${i.back}`) ],
+                });
+                "#,
+            )
+            .unwrap(),
+        );
+        t.pump();
+        t.app.screen = Screen::Automations;
+        t.app.rules_index = 1;
+        let screen = t.render(140, 24);
+        assert!(
+            screen.contains("Sends   publish x/back (when on, from the script, not sent yet)"),
+            "{screen}"
+        );
+        t.message("home/back/contact", b"true");
+        t.message("home/back/contact", b"false");
+        t.pump();
+        let screen = t.render(140, 24);
+        assert!(
+            screen.contains("Sends   publish x/back back=false (when on, from the script, sent "),
+            "{screen}"
         );
     }
 

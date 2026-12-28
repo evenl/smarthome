@@ -28,20 +28,11 @@ struct Args {
     /// Do the daemon's work inside the TUI instead (only while it runs).
     #[arg(long)]
     standalone: bool,
-    /// (The old subcommands; only to say where they went.)
-    #[arg(hide = true)]
-    old_command: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    match args.old_command.as_deref() {
-        None => {}
-        Some("daemon") => bail!("the daemon is a program of its own now: run `smarthomed`"),
-        Some("tui") => bail!("`smarthome` is the TUI now: run it without `tui`"),
-        Some(other) => bail!("unexpected argument `{other}` (see `smarthome --help`)"),
-    }
     let config = Config::load(&args.config)?;
     // devices.toml, catalog.toml, the history and the socket live next to the config file.
     let dir = args.config.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -69,8 +60,20 @@ async fn main() -> Result<()> {
     }
 }
 
+/// How the daemon's log names this TUI: by its terminal, e.g. "TUI pts/5",
+/// so it's clear which one changed something by hand.
+fn frontend_name() -> String {
+    match std::fs::read_link("/proc/self/fd/0") {
+        Ok(tty) => match tty.to_string_lossy().strip_prefix("/dev/") {
+            Some(name) => format!("TUI {name}"),
+            None => "TUI".into(),
+        },
+        Err(_) => "TUI".into(),
+    }
+}
+
 async fn tui(target: client::Target, label: String, dir: &Path) -> Result<()> {
-    let (requests, events) = client::spawn(target);
+    let (requests, events) = client::spawn(target, Some(frontend_name()));
     let mut app = App::new(label);
     // What the TUI remembers between runs (e.g. folded automations files).
     let state = dir.join(smarthome::app::UI_STATE_FILE);

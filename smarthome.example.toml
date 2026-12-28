@@ -23,8 +23,9 @@ host = "192.168.1.10"
 # The daemon runs the data sources and history; frontends connect here.
 # socket = "smarthome.sock"  # Unix socket, relative to this file
 
-# The battery monitor (off unless turned on).
-# [batteries]
+# Monitors: notifications when a battery runs low or a value passes a
+# threshold (off unless turned on).
+# [monitors]
 # enabled = true
 
 # Where home is, for sunrise and sunset in automations (clock()).
@@ -32,9 +33,14 @@ host = "192.168.1.10"
 # latitude = 59.91    # degrees, north positive
 # longitude = 10.75   # degrees, east positive
 
+# The web frontend (smarthome-web). It won't start without a password.
+# [web]
+# listen = "0.0.0.0:8080"   # all interfaces; "127.0.0.1:8080" for this machine only
+# password_hash = "..."     # from `smarthome-web --hash-password`
+
 [log]
 # The notification log: levels error, warn, info, debug, trace.
 # file = "notifications.log"   # relative to this file; "" for no file
 # file_level = "debug"         # the least important entries written to the file
-# window_level = "info"        # the least important the main menu shows at first (l changes it)
+# window_level = "info"        # the least important the main menu shows at first (f filters)
 # max_size_mb = 10             # then the file is moved to <file>.1

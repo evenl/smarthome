@@ -6,19 +6,23 @@
 //! its own copy up to date. Other requests are answered with a
 //! [`ServerMsg::Reply`] carrying the request's `id`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::automation::{
     AutomationFile, RuleInfo, RuleState, TriggerInfo, TriggerState, VariableInfo,
 };
-use crate::battery::{BatteryMonitor, BatteryProfile};
+use crate::battery::BatteryProfile;
 use crate::history::{KeyStats, Sample};
 pub use crate::log::Level;
+use crate::model::ValueSpec;
+use crate::monitor::Monitor;
 use crate::node::{Node, Property, Value};
 use crate::store::{Location, LocationId, SavedDevice};
 
 /// Bumped when messages change incompatibly.
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 33;
 
 /// A data source's connection (e.g. to the MQTT broker).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +64,10 @@ pub struct SourceState {
 pub struct ClientMsg {
     pub id: u64,
     pub request: Request,
+    /// Which frontend sent it, e.g. "TUI pts/5" or "web 192.168.86.37";
+    /// the daemon names it in the log for changes made by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,24 +111,22 @@ pub enum Request {
     RemoveLocation {
         id: LocationId,
     },
-    /// Adds a battery monitor, or replaces the one for (`device_id`, `key`)
+    /// Adds a monitor, or replaces the one for (`device_id`, `key`)
     /// given in `replace`.
-    SetBattery {
-        monitor: BatteryMonitor,
+    SetMonitor {
+        monitor: Monitor,
         #[serde(default)]
         replace: Option<(String, String)>,
     },
-    RemoveBattery {
+    RemoveMonitor {
         device_id: String,
         key: String,
     },
     /// Dismisses a notification, or all of them (`None`).
+    /// Dismisses these notifications (e.g. the one selected, or all
+    /// that are shown).
     DismissNotification {
-        id: Option<u64>,
-        /// With no `id`: only those at this level or more important (the
-        /// ones shown); `None` is all.
-        #[serde(default)]
-        level: Option<Level>,
+        ids: Vec<u64>,
     },
     /// Adds the values a device sends that its catalog model doesn't
     /// list to the user's `catalog.toml` (with guessed types).
@@ -177,14 +183,14 @@ pub struct Snapshot {
     pub nodes: Vec<Node>,
     pub devices: Vec<SavedDevice>,
     pub locations: Vec<Location>,
-    pub batteries: Vec<BatteryMonitor>,
+    pub monitors: Vec<Monitor>,
     pub battery_profiles: BatteryProfiles,
-    /// The current level of each battery monitor.
+    /// What each monitor measures.
     #[serde(default)]
-    pub battery_levels: Vec<BatteryLevel>,
-    /// Whether the battery monitor is on (`[batteries] enabled`).
+    pub monitor_states: Vec<MonitorState>,
+    /// Whether monitors are on (`[monitors] enabled`).
     #[serde(default)]
-    pub batteries_enabled: bool,
+    pub monitors_enabled: bool,
     /// Notifications for the user, oldest first.
     #[serde(default)]
     pub notifications: Vec<Notification>,
@@ -205,6 +211,9 @@ pub struct Snapshot {
     /// The least important notifications the main menu shows at first.
     #[serde(default)]
     pub window_level: Level,
+    /// The values of each device (by ID) that can be set, through its mapper.
+    #[serde(default)]
+    pub controls: BTreeMap<String, Vec<ValueSpec>>,
 }
 
 /// The automation rules, from the files of the automations folder.
@@ -226,12 +235,12 @@ pub struct Automations {
     /// A problem with the folder, or with the rules together (e.g. rules
     /// that keep changing variables).
     pub error: Option<String>,
-    /// Something to tell the user, e.g. an old file that is no longer read.
-    #[serde(default)]
-    pub notice: Option<String>,
     /// Commands to devices are not sent (for trying out scripts).
     #[serde(default)]
     pub paused: bool,
+    /// The `.rhai` files of the mapper folder, by name, with their problems.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappers: Vec<AutomationFile>,
 }
 
 /// Something the user should know about, shown on the main menu until
@@ -256,17 +265,29 @@ pub struct Notification {
     pub lasting: bool,
 }
 
-/// The level of a battery monitor, worked out by the daemon.
+/// What a monitor measures, worked out by the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BatteryLevel {
+pub struct MonitorState {
     pub device_id: String,
     pub key: String,
-    /// The device's current value, if it reported one.
+    /// The device's current value as a number, if it is one.
     pub value: Option<f64>,
-    /// The level in %, when there is a value and a profile.
+    /// Battery monitors: the level in %, when there is a value and a profile.
     pub percent: Option<f64>,
+    /// The value as shown, with its unit (e.g. `71 °C`, `open`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
     /// Why the profile's script couldn't work out the level.
     pub error: Option<String>,
+    /// The condition holds: its notification is (or was, if dismissed) up.
+    #[serde(default)]
+    pub triggered: bool,
+    /// When the value was last reported (unix ms), if it has been.
+    #[serde(default)]
+    pub reported: Option<i64>,
+    /// Not reported for longer than `silent_after`.
+    #[serde(default)]
+    pub silent: bool,
 }
 
 /// The battery profiles, from `battery_profiles.rhai`.
@@ -289,6 +310,8 @@ pub enum Event {
     Values {
         id: String,
         last_seen: i64,
+        #[serde(default)]
+        last_report: Option<i64>,
         online: Option<bool>,
         values: Vec<(String, Property)>,
     },
@@ -296,12 +319,12 @@ pub enum Event {
     Devices(Vec<SavedDevice>),
     /// The locations changed.
     Locations(Vec<Location>),
-    /// The battery monitors changed.
-    Batteries(Vec<BatteryMonitor>),
+    /// The monitors changed.
+    Monitors(Vec<Monitor>),
     /// The battery profiles file changed.
     BatteryProfiles(BatteryProfiles),
-    /// The levels of the battery monitors changed.
-    BatteryLevels(Vec<BatteryLevel>),
+    /// What the monitors measure changed.
+    MonitorStates(Vec<MonitorState>),
     /// The notifications changed.
     Notifications(Vec<Notification>),
     /// The automations file changed.
@@ -314,6 +337,9 @@ pub enum Event {
     Variables(Vec<(String, Value)>),
     /// Total messages received from all sources (sent at most about once a second).
     MessageCount(u64),
+    /// The values of the devices that can be set changed (see
+    /// [`Snapshot::controls`]).
+    Controls(BTreeMap<String, Vec<ValueSpec>>),
 }
 
 /// The history of a device, for the History screen.

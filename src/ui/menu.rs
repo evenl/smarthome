@@ -3,9 +3,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState};
 
-use crate::app::{App, CONFIG_MENU, Target};
+use crate::app::{App, CONFIG_MENU, FilterRow, Target};
 use crate::log::Level;
 
 /// Most notifications shown at once (the list scrolls).
@@ -68,11 +68,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(info_lines), info);
     let n = menu.len();
     let keys = if app.notifications_focused {
-        "↑↓ · d/D dismiss · z snooze 1h · l level · Tab".to_string()
+        "↑↓ · d/D dismiss · z snooze 1h · f filter · Tab".to_string()
     } else if app.notification_order().is_empty() {
-        format!("↑↓ move · Enter select · 1-{n} · l level · q quit")
+        format!("↑↓ move · Enter select · 1-{n} · f filter · q quit")
     } else {
-        format!("↑↓ · Enter · 1-{n} · Tab notes · l level · q quit")
+        format!("↑↓ · Enter · 1-{n} · Tab notes · f filter · q quit")
     };
     super::help(f, help, &keys);
 }
@@ -117,13 +117,8 @@ pub fn draw_config(f: &mut Frame, area: Rect, app: &App) {
 /// The notifications, newest first.
 fn draw_notifications(f: &mut Frame, area: Rect, app: &App) {
     let order = app.notification_order();
-    let level = match app.notification_level {
-        Level::Error => "errors".to_string(),
-        Level::Trace => "all levels".to_string(),
-        l => format!("{} and up", l.name()),
-    };
     let block = super::block(
-        format!(" Notifications ({}) · {level} ", order.len()),
+        format!(" Notifications ({}) · {} ", order.len(), filter_label(app)),
         app.notifications_focused,
     );
     if order.is_empty() {
@@ -178,6 +173,90 @@ fn draw_notifications(f: &mut Frame, area: Rect, app: &App) {
 
 /// A notification's level, coloured: ERROR red, WARN yellow, and the
 /// detail levels grey.
+/// What the notifications panel shows, e.g. `error, warn, info` or
+/// `all levels · 1 source hidden`.
+fn filter_label(app: &App) -> String {
+    let levels = app.shown_levels();
+    let mut label = match levels.len() {
+        0 => "no levels".to_string(),
+        n if n == Level::ALL.len() => "all levels".to_string(),
+        _ => levels
+            .iter()
+            .map(|l| l.name())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    match app.ui_state.hidden_sources.len() {
+        0 => {}
+        1 => label.push_str(" · 1 source hidden"),
+        n => label.push_str(&format!(" · {n} sources hidden")),
+    }
+    label
+}
+
+/// The popup choosing which notifications are shown: a box per level and
+/// per kind of source, with how many notifications each has.
+pub fn draw_filter(f: &mut Frame, app: &App, index: usize) {
+    let rows = app.filter_rows();
+    let height = (rows.len() as u16 + 2).min(f.area().height);
+    let [area] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(f.area());
+    let [area] = Layout::horizontal([Constraint::Length(44)])
+        .flex(Flex::Center)
+        .areas(area);
+    let first_source = rows.iter().position(|r| matches!(r, FilterRow::Source(_)));
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mark = if app.filter_shows(row) { "[x]" } else { "[ ]" };
+            let (group, name) = match row {
+                FilterRow::Level(l) => (if i == 0 { "Level" } else { "" }, level_cell(*l)),
+                FilterRow::Source(s) => (
+                    if Some(i) == first_source {
+                        "Source"
+                    } else {
+                        ""
+                    },
+                    Cell::from(s.clone()),
+                ),
+            };
+            Row::new(vec![
+                Cell::from(group).dim(),
+                Cell::from(mark),
+                name,
+                Cell::from(format!("{:>6}", app.filter_count(row))).dim(),
+            ])
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(6),
+        Constraint::Length(3),
+        Constraint::Fill(1),
+        Constraint::Length(6),
+    ];
+    let count = table_rows.len();
+    let table = Table::new(table_rows, widths)
+        .column_spacing(1)
+        .row_highlight_style(super::highlight(true))
+        .block(super::block(
+            " Show · Space toggle · a all · Esc ".into(),
+            true,
+        ));
+    let mut state = TableState::default().with_selected(Some(index));
+    f.render_widget(Clear, area);
+    f.render_stateful_widget(table, area, &mut state);
+    super::register_rows(
+        app,
+        super::inner(area),
+        0,
+        state.offset(),
+        count,
+        Target::FilterRow,
+    );
+}
+
 fn level_cell(level: Level) -> Cell<'static> {
     let style = match level {
         Level::Error => Style::new().fg(Color::Red).bold(),
@@ -212,7 +291,7 @@ mod tests {
     use crate::testkit::Harness;
 
     #[test]
-    fn l_changes_the_levels_shown() {
+    fn the_filter_chooses_what_is_shown() {
         let mut t = Harness::new();
         // Debug entries, but no file.
         let config = LogConfig {
@@ -231,26 +310,70 @@ mod tests {
         t.message("home/a/contact", b"true");
         t.pump();
         let menu = t.render(120, 40);
-        assert!(menu.contains("Notifications (1) · info and up"), "{menu}");
+        assert!(
+            menu.contains("Notifications (1) · error, warn, info"),
+            "{menu}"
+        );
         assert!(menu.contains("WARN  Automation"), "{menu}");
         assert!(!menu.contains("Opened fired"), "debug isn't shown: {menu}");
-        t.key(KeyCode::Char('l'));
-        assert_eq!(t.app.notification_level, Level::Debug);
+        // f opens the filter: the levels, then the sources.
+        t.key(KeyCode::Char('f'));
+        let screen = t.render(120, 40);
+        assert!(screen.contains("[x] WARN"), "{screen}");
+        assert!(screen.contains("[ ] DEBUG"), "{screen}");
+        assert!(screen.contains("Source [x] Automation"), "{screen}");
+        // 4 ticks debug; Space on warn unticks it.
+        t.key(KeyCode::Char('4'));
+        t.key(KeyCode::Up);
+        t.key(KeyCode::Up);
+        t.key(KeyCode::Char(' '));
+        let shown = t.app.shown_levels();
+        assert!(shown.contains(&Level::Debug) && !shown.contains(&Level::Warn));
+        t.key(KeyCode::Esc);
+        assert_eq!(t.app.notification_filter, None);
         let menu = t.render(120, 40);
-        assert!(menu.contains("· debug and up"), "{menu}");
+        assert!(menu.contains("· error, info, debug "), "{menu}");
         assert!(menu.contains("DEBUG Automation"), "{menu}");
-        assert!(menu.contains("Opened fired"), "{menu}");
-        // D dismisses only those shown.
-        t.key(KeyCode::Char('l'));
-        t.key(KeyCode::Char('l'));
-        assert_eq!(t.app.notification_level, Level::Error);
-        t.key(KeyCode::Char('l'));
-        t.key(KeyCode::Char('l'));
-        assert_eq!(t.app.notification_level, Level::Info);
+        assert!(!menu.contains("WARN  Automation"), "{menu}");
+        // Hiding the source hides them all.
+        t.key(KeyCode::Char('f'));
+        t.key(KeyCode::End);
+        t.app.notification_filter = Some(t.app.filter_rows().len() - 1);
+        t.key(KeyCode::Char(' '));
+        t.key(KeyCode::Esc);
+        assert!(t.app.notification_order().is_empty());
+        assert!(t.render(120, 40).contains("1 source hidden"));
+        // a shows everything again.
+        t.key(KeyCode::Char('f'));
+        t.key(KeyCode::Char('a'));
+        t.key(KeyCode::Esc);
+        assert!(t.render(120, 40).contains("· all levels "));
+        // D dismisses only those shown: not the warning.
+        t.key(KeyCode::Char('f'));
+        t.key(KeyCode::Char('2'));
+        t.key(KeyCode::Esc);
         t.key(KeyCode::Tab);
         t.key(KeyCode::Char('D'));
         t.pump();
         assert!(t.app.notification_order().is_empty());
-        assert!(!t.app.notifications.is_empty(), "the debug ones stay");
+        assert_eq!(t.app.notifications.len(), 1, "the warning stays");
+        assert_eq!(t.app.notifications[0].level, Level::Warn);
+    }
+
+    #[test]
+    fn the_filter_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("smarthome-filter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tui_state.toml");
+        let mut t = Harness::new();
+        t.app.ui_state_path = Some(path.clone());
+        t.key(KeyCode::Char('f'));
+        t.key(KeyCode::Char('3')); // info off
+        let state = crate::app::UiState::load(&path);
+        assert_eq!(
+            state.notification_levels,
+            Some([Level::Error, Level::Warn].into_iter().collect())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

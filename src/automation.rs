@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rhai::{AST, Array, Dynamic, Engine, FnPtr, Map, Module, Scope};
+use rhai::{AST, Array, Dynamic, Engine, FnPtr, Map, Module, NativeCallContext, Scope};
 use serde::{Deserialize, Serialize};
 
 use crate::log::Level;
@@ -107,53 +107,121 @@ pub struct RuleInfo {
     pub controls: Vec<ControlInfo>,
     /// The commands it sends when it turns on, and off (as shown).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sends_on: Vec<String>,
+    pub sends_on: Vec<SendInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sends_off: Vec<String>,
+    pub sends_off: Vec<SendInfo>,
 }
 
-/// A device a rule drives: `key` is set to `on` when the rule turns on and
-/// to `off` when it turns off (either may be missing).
+/// A device a rule drives: the values in `on` are set when the rule turns
+/// on, those in `off` when it turns off (either may be empty).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlInfo {
     /// As written: "Location/Name", a name or a device ID.
     pub device: String,
-    pub key: String,
-    pub on: Option<Value>,
-    pub off: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<(String, Value)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<(String, Value)>,
+}
+
+/// Values set together, e.g. "light/0 = on, brightness = 80".
+pub fn values_text(values: &[(String, Value)]) -> String {
+    values
+        .iter()
+        .map(|(k, v)| format!("{k} = {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A command worked out and ready to go to a device.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outgoing {
-    /// Set a device's value (`device` as written in the script).
+    /// Set values of a device, together (`device` as written in the
+    /// script).
     Device {
         device: String,
-        key: String,
-        value: Value,
+        values: Vec<(String, Value)>,
     },
     /// Publish an MQTT message.
     Publish { topic: String, payload: String },
 }
 
 impl Outgoing {
+    /// Its value, e.g. "ON"; the payload for publish.
+    pub fn value_text(&self) -> String {
+        match self {
+            Outgoing::Device { values, .. } => match values.as_slice() {
+                [(_, value)] => value.to_string(),
+                _ => values_text(values),
+            },
+            Outgoing::Publish { payload, .. } => payload.clone(),
+        }
+    }
+
     /// For the log, e.g. "Hall/Lamp state = ON".
     pub fn label(&self) -> String {
         match self {
-            Outgoing::Device { device, key, value } => format!("{device} {key} = {value}"),
+            Outgoing::Device { device, values } => format!("{device} {}", values_text(values)),
             Outgoing::Publish { topic, payload } => format!("{topic} ← {payload}"),
         }
     }
+}
+
+/// A command a rule or trigger sends, as the frontends show it: e.g.
+/// "Hall/Fan state =" and "TOGGLE", or "publish home/alarm" and a value
+/// worked out by a function in the script.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SendInfo {
+    /// What it sets: "Hall/Fan state =", or "publish home/alarm".
+    pub target: String,
+    /// The value, when the script gives it as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The function working the value out, as written in the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+impl SendInfo {
+    /// E.g. "Hall/Fan state = TOGGLE"; "Hall/Lamp brightness = (from the
+    /// script)" for a value worked out each time.
+    pub fn label(&self) -> String {
+        format!(
+            "{} {}",
+            self.target,
+            self.value.as_deref().unwrap_or("(from the script)")
+        )
+    }
+}
+
+/// What a rule or trigger last did with one of its commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sent {
+    /// When (unix ms).
+    pub at: i64,
+    /// The value it worked out (a payload for publish); `None` when working
+    /// it out failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Why it wasn't sent (paused, or an error); `None` when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// A command as written in a script: its value may be a function of the
 /// inputs.
 #[derive(Clone)]
 enum CommandDecl {
+    /// One value of a device...
     Device {
         device: String,
         key: String,
         value: CommandValue,
+    },
+    /// ...or several together: a map of key → value.
+    DeviceValues {
+        device: String,
+        values: CommandValue,
     },
     Publish {
         topic: String,
@@ -164,29 +232,107 @@ enum CommandDecl {
 #[derive(Clone)]
 enum CommandValue {
     Fixed(Dynamic),
-    Script(FnPtr),
+    /// A function, and its text in the script (if it could be found).
+    Script(FnPtr, Option<String>),
 }
 
 impl CommandDecl {
-    /// As shown on the Automations screen, e.g. "Hall/Fan state = TOGGLE".
-    fn label(&self) -> String {
-        let value = |v: &CommandValue| match v {
-            CommandValue::Fixed(d) => d.to_string(),
-            CommandValue::Script(_) => "(worked out)".into(),
+    /// As shown on the Automations screen.
+    fn info(&self) -> SendInfo {
+        let (target, v) = match self {
+            CommandDecl::Device { device, key, value } => (format!("{device} {key} ="), value),
+            CommandDecl::DeviceValues { device, values } => (device.clone(), values),
+            CommandDecl::Publish { topic, payload } => (format!("publish {topic}"), payload),
         };
-        match self {
-            CommandDecl::Device {
-                device,
-                key,
-                value: v,
-            } => {
-                format!("{device} {key} = {}", value(v))
-            }
-            CommandDecl::Publish { topic, payload } => {
-                format!("publish {topic} {}", value(payload))
-            }
+        match v {
+            CommandValue::Fixed(d) => SendInfo {
+                target,
+                value: Some(match (self, d.clone().try_cast::<Map>()) {
+                    (CommandDecl::DeviceValues { .. }, Some(map)) => map
+                        .iter()
+                        .map(|(k, v)| format!("{k} = {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => d.to_string(),
+                }),
+                code: None,
+            },
+            CommandValue::Script(_, code) => SendInfo {
+                target,
+                value: None,
+                code: code.clone(),
+            },
         }
     }
+}
+
+/// The text of argument `index` (from 0) of the call at `pos` in `text`,
+/// e.g. `|i| i.level * 2` of `command("Hall/Lamp", "brightness", |i|
+/// i.level * 2)`. Strings, comments and brackets are skipped over.
+fn call_argument(text: &str, pos: rhai::Position, index: usize) -> Option<String> {
+    let (line, column) = (pos.line()?, pos.position()?);
+    let start: usize = text
+        .split_inclusive('\n')
+        .take(line - 1)
+        .map(str::len)
+        .sum::<usize>()
+        + text
+            .split_inclusive('\n')
+            .nth(line - 1)?
+            .char_indices()
+            .nth(column - 1)?
+            .0;
+    let rest = &text[start..];
+    let open = rest.find('(')?;
+    let mut chars = rest[open + 1..].char_indices().peekable();
+    let body = &rest[open + 1..];
+    let (mut depth, mut arg, mut from) = (0usize, 0usize, 0usize);
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' | '`' | '\'' => {
+                // To the closing quote (a backslash escapes the next one).
+                while let Some((_, d)) = chars.next() {
+                    if d == '\\' {
+                        chars.next();
+                    } else if d == c {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek().is_some_and(|(_, d)| *d == '/') => {
+                for (_, d) in chars.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek().is_some_and(|(_, d)| *d == '*') => {
+                chars.next();
+                let mut star = false;
+                for (_, d) in chars.by_ref() {
+                    if star && d == '/' {
+                        break;
+                    }
+                    star = d == '*';
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth > 0 => depth -= 1,
+            ',' | ')' if depth == 0 => {
+                if arg == index {
+                    let code = body[from..i].trim();
+                    return (!code.is_empty()).then(|| code.to_string());
+                }
+                if c == ')' {
+                    return None;
+                }
+                arg += 1;
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What a frontend knows about a trigger: it fires when one of its `on`
@@ -219,7 +365,7 @@ pub struct TriggerInfo {
     pub restarts: Vec<String>,
     /// The commands it sends when it fires (as shown).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sends: Vec<String>,
+    pub sends: Vec<SendInfo>,
 }
 
 /// The state of a trigger, kept by the daemon.
@@ -238,6 +384,10 @@ pub struct TriggerState {
     pub failed: Option<String>,
     /// The text of its last notification.
     pub notice: Option<String>,
+    /// What it last did with each of its commands (as in
+    /// [`TriggerInfo::sends`]), since the daemon started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<Option<Sent>>,
 }
 
 /// An enumeration type: a variable of it holds one of `values`.
@@ -436,6 +586,12 @@ pub struct RuleState {
     pub error: Option<String>,
     /// The notification text, while on.
     pub notice: Option<String>,
+    /// What it last did with each of its commands (as in
+    /// [`RuleInfo::sends_on`] and `sends_off`), since the daemon started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_on: Vec<Option<Sent>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_off: Vec<Option<Sent>>,
 }
 
 /// A length of time for the timer fields, from `seconds`, `minutes` or
@@ -547,7 +703,8 @@ impl std::fmt::Debug for FileRules {
     }
 }
 
-fn engine(found: Found, file: &str) -> Engine {
+/// The engine for automations file `file`, whose text is `text`.
+fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(MAX_OPERATIONS);
     engine.set_max_call_levels(32);
@@ -629,11 +786,11 @@ fn engine(found: Found, file: &str) -> Engine {
          on: Dynamic,
          off: Dynamic|
          -> Result<ControlInfo, Box<rhai::EvalAltResult>> {
+            let key = key.trim().to_string();
             Ok(ControlInfo {
                 device: device.trim().to_string(),
-                key: key.trim().to_string(),
-                on: Some(from_dynamic(&on)?),
-                off: Some(from_dynamic(&off)?),
+                on: vec![(key.clone(), from_dynamic(&on)?)],
+                off: vec![(key, from_dynamic(&off)?)],
             })
         },
     );
@@ -642,29 +799,83 @@ fn engine(found: Found, file: &str) -> Engine {
         |device: &str, key: &str, on: Dynamic| -> Result<ControlInfo, Box<rhai::EvalAltResult>> {
             Ok(ControlInfo {
                 device: device.trim().to_string(),
-                key: key.trim().to_string(),
-                on: Some(from_dynamic(&on)?),
-                off: None,
+                on: vec![(key.trim().to_string(), from_dynamic(&on)?)],
+                off: Vec::new(),
             })
         },
     );
-    let command_value = |d: Dynamic| match d.clone().try_cast::<FnPtr>() {
-        Some(f) => CommandValue::Script(f),
+    // Several values together: device("Bad/Dimmer", #{ "light/0": "on",
+    // brightness: 80, transition: 5000 }, #{ "light/0": "off" }).
+    engine.register_fn(
+        "device",
+        |device: &str, on: Map, off: Map| -> Result<ControlInfo, Box<rhai::EvalAltResult>> {
+            Ok(ControlInfo {
+                device: device.trim().to_string(),
+                on: map_values(&on)?,
+                off: map_values(&off)?,
+            })
+        },
+    );
+    engine.register_fn(
+        "device",
+        |device: &str, on: Map| -> Result<ControlInfo, Box<rhai::EvalAltResult>> {
+            Ok(ControlInfo {
+                device: device.trim().to_string(),
+                on: map_values(&on)?,
+                off: Vec::new(),
+            })
+        },
+    );
+    // A function's text is cut out of the script, for the frontends.
+    let command_value = move |text: &str, ctx: &NativeCallContext, d: Dynamic, index| match d
+        .clone()
+        .try_cast::<FnPtr>()
+    {
+        Some(f) => CommandValue::Script(f, call_argument(text, ctx.call_position(), index)),
         None => CommandValue::Fixed(d),
     };
-    engine.register_fn("command", move |device: &str, key: &str, value: Dynamic| {
-        CommandDecl::Device {
-            device: device.trim().to_string(),
-            key: key.trim().to_string(),
-            value: command_value(value),
-        }
-    });
-    engine.register_fn("publish", move |topic: &str, payload: Dynamic| {
-        CommandDecl::Publish {
+    let script = text.clone();
+    engine.register_fn(
+        "command",
+        move |ctx: NativeCallContext, device: &str, key: &str, value: Dynamic| {
+            CommandDecl::Device {
+                device: device.trim().to_string(),
+                key: key.trim().to_string(),
+                value: command_value(&script, &ctx, value, 2),
+            }
+        },
+    );
+    // Several values together: a map, or a function giving one.
+    let script = text.clone();
+    engine.register_fn(
+        "command",
+        move |ctx: NativeCallContext,
+              device: &str,
+              values: Dynamic|
+              -> Result<CommandDecl, Box<rhai::EvalAltResult>> {
+            if let Some(map) = values.clone().try_cast::<Map>() {
+                map_values(&map)?;
+            } else if !values.is_fnptr() {
+                return Err(format!(
+                    "command(\"{device}\", ...): give a key and a value, or a map of them \
+                     (or a function giving one), not {}",
+                    values.type_name()
+                )
+                .into());
+            }
+            Ok(CommandDecl::DeviceValues {
+                device: device.trim().to_string(),
+                values: command_value(&script, &ctx, values, 1),
+            })
+        },
+    );
+    engine.register_fn(
+        "publish",
+        move |ctx: NativeCallContext, topic: &str, payload: Dynamic| CommandDecl::Publish {
             topic: topic.trim().to_string(),
-            payload: command_value(payload),
-        }
-    });
+            payload: command_value(&text, &ctx, payload, 1),
+        },
+    );
     engine.register_fn("clock", || InputSource::Clock);
     engine.register_fn("value", |device: &str, key: &str| InputSource::Value {
         device: device.trim().to_string(),
@@ -747,6 +958,22 @@ pub fn sun_minutes(date: chrono::NaiveDate, latitude: f64, longitude: f64) -> (i
 }
 
 /// A script value as a variable value.
+/// The values of a map given to device(...) or command(...), keys as
+/// written.
+fn map_values(map: &Map) -> Result<Vec<(String, Value)>, String> {
+    if map.is_empty() {
+        return Err("give at least one value, e.g. #{ brightness: 80 }".into());
+    }
+    map.iter()
+        .map(|(k, v)| {
+            Ok((
+                k.trim().to_string(),
+                from_dynamic(v).map_err(|e| format!("{k}: {e}"))?,
+            ))
+        })
+        .collect()
+}
+
 fn from_dynamic(d: &Dynamic) -> Result<Value, String> {
     if let Ok(b) = d.as_bool() {
         Ok(Value::Bool(b))
@@ -788,7 +1015,7 @@ impl FileRules {
     /// own; see [`RuleSet::link`] for checks across files).
     pub fn compile(name: &str, text: &str) -> Result<Self, String> {
         let found = Found::default();
-        let mut engine = engine(found.clone(), name);
+        let mut engine = engine(found.clone(), name, Arc::from(text));
         let ast = engine.compile(text).map_err(|e| e.to_string())?;
         let mut scope = Scope::new();
         engine
@@ -1154,7 +1381,7 @@ impl FileRules {
                 level,
                 sets: set.iter().map(|(v, _)| v.clone()).collect(),
                 restarts,
-                sends: send.iter().map(CommandDecl::label).collect(),
+                sends: send.iter().map(CommandDecl::info).collect(),
             },
             when,
             notify,
@@ -1353,8 +1580,8 @@ impl FileRules {
                 sets_on: set_on.iter().map(|(v, _)| v.clone()).collect(),
                 sets_off: set_off.iter().map(|(v, _)| v.clone()).collect(),
                 controls,
-                sends_on: send_on.iter().map(CommandDecl::label).collect(),
-                sends_off: send_off.iter().map(CommandDecl::label).collect(),
+                sends_on: send_on.iter().map(CommandDecl::info).collect(),
+                sends_off: send_off.iter().map(CommandDecl::info).collect(),
             },
             when,
             reset,
@@ -1375,7 +1602,7 @@ fn work_out(
 ) -> Result<Outgoing, String> {
     let value = |v: &CommandValue| match v {
         CommandValue::Fixed(d) => Ok(d.clone()),
-        CommandValue::Script(f) => call(f),
+        CommandValue::Script(f, _) => call(f),
     };
     match decl {
         CommandDecl::Device {
@@ -1384,9 +1611,25 @@ fn work_out(
             value: v,
         } => Ok(Outgoing::Device {
             device: device.clone(),
-            key: key.clone(),
-            value: from_dynamic(&value(v)?).map_err(|e| format!("{device} {key}: {e}"))?,
+            values: vec![(
+                key.clone(),
+                from_dynamic(&value(v)?).map_err(|e| format!("{device} {key}: {e}"))?,
+            )],
         }),
+        CommandDecl::DeviceValues { device, values } => {
+            let given = value(values)?;
+            let map = given.clone().try_cast::<Map>().ok_or_else(|| {
+                format!(
+                    "{device}: the function should give a map of values, e.g. #{{ brightness: 80 }}, \
+                     not {}",
+                    given.type_name()
+                )
+            })?;
+            Ok(Outgoing::Device {
+                device: device.clone(),
+                values: map_values(&map).map_err(|e| format!("{device}: {e}"))?,
+            })
+        }
         CommandDecl::Publish { topic, payload } => Ok(Outgoing::Publish {
             topic: topic.clone(),
             payload: command_payload(&value(payload)?),
@@ -1925,57 +2168,68 @@ impl RuleSet {
     }
 
     /// The commands rule `rule` sends on turning on (`on`) or off: its
-    /// controlled devices first, then `send_when_on`/`send_when_off`.
+    /// controlled devices first, then `send_when_on`/`send_when_off` (with
+    /// their place in [`RuleInfo::sends_on`] or `sends_off`).
     pub fn rule_commands(
         &self,
         rule: usize,
         on: bool,
         values: &[Value],
-    ) -> Vec<Result<Outgoing, String>> {
+    ) -> Vec<(Option<usize>, Result<Outgoing, String>)> {
         let (file, r) = self.rule(rule);
-        let mut out: Vec<Result<Outgoing, String>> = r
+        let mut out: Vec<(Option<usize>, Result<Outgoing, String>)> = r
             .info
             .controls
             .iter()
             .filter_map(|c| {
-                let value = if on { c.on.clone() } else { c.off.clone() }?;
-                Some(Ok(Outgoing::Device {
-                    device: c.device.clone(),
-                    key: c.key.clone(),
-                    value,
-                }))
+                let values = if on { c.on.clone() } else { c.off.clone() };
+                (!values.is_empty()).then(|| {
+                    (
+                        None,
+                        Ok(Outgoing::Device {
+                            device: c.device.clone(),
+                            values,
+                        }),
+                    )
+                })
             })
             .collect();
         let decls = if on { &r.send_on } else { &r.send_off };
         let inputs = self.input_map(rule, values);
-        for decl in decls {
-            out.push(work_out(decl, |f| {
-                f.call::<Dynamic>(&file.engine, &file.ast, (inputs.clone(),))
-                    .map_err(|e| e.to_string())
-            }));
+        for (n, decl) in decls.iter().enumerate() {
+            out.push((
+                Some(n),
+                work_out(decl, |f| {
+                    f.call::<Dynamic>(&file.engine, &file.ast, (inputs.clone(),))
+                        .map_err(|e| e.to_string())
+                }),
+            ));
         }
         out
     }
 
-    /// The commands trigger `trigger` sends when it fires.
+    /// The commands trigger `trigger` sends when it fires (with their
+    /// place in [`TriggerInfo::sends`]).
     pub fn trigger_commands(
         &self,
         trigger: usize,
         values: &[Option<Value>],
         old: &[Option<Value>],
-    ) -> Vec<Result<Outgoing, String>> {
+    ) -> Vec<(Option<usize>, Result<Outgoing, String>)> {
         let decls = &self.trigger(trigger).1.send;
         decls
             .iter()
-            .map(|decl| {
-                work_out(decl, |f| {
+            .enumerate()
+            .map(|(n, decl)| {
+                let out = work_out(decl, |f| {
                     self.call_trigger_fn(
                         trigger,
                         f,
                         vec![self.trigger_map(trigger, values).into()],
                         self.trigger_map(trigger, old),
                     )
-                })
+                });
+                (Some(n), out)
             })
             .collect()
     }
@@ -2230,6 +2484,22 @@ pub fn index_by_name(rules: &[RuleInfo]) -> HashMap<String, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_argument_is_cut_out_of_the_script() {
+        let text = "let x = 1;\n  command(\"A, b\", \"k\", |i| f(i.a, [1, 2]) // a, comment\n  ) ;";
+        let at = rhai::Position::new(2, 3);
+        assert_eq!(call_argument(text, at, 0).as_deref(), Some("\"A, b\""));
+        assert_eq!(
+            call_argument(text, at, 2).as_deref(),
+            Some("|i| f(i.a, [1, 2]) // a, comment")
+        );
+        assert_eq!(call_argument(text, at, 3), None);
+        assert_eq!(
+            call_argument("ø command(1, `x)`)", rhai::Position::new(1, 3), 1).as_deref(),
+            Some("`x)`")
+        );
+    }
 
     const RULES: &str = r#"
         rule("Freezer warm", #{

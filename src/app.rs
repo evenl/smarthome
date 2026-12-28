@@ -12,15 +12,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::{Position, Rect};
 
 use crate::automation::{InputSource, RuleState, TriggerState};
-use crate::battery::{self, BatteryMonitor, BatteryProfile};
+use crate::battery::{self, BatteryProfile};
 use crate::client::ClientEvent;
 use crate::history::{KeyStats, Sample};
 use crate::hub::MAX_NAME_LEN;
 use crate::log::Level;
+use crate::monitor::{self, Condition, Monitor, MonitorKind};
 use crate::node::{Node, Value};
 pub use crate::protocol::ConnStatus;
 use crate::protocol::{
-    Automations, BatteryLevel, BatteryProfiles, ClientMsg, Event, HistoryPage, HistoryQuery,
+    Automations, BatteryProfiles, ClientMsg, Event, HistoryPage, HistoryQuery, MonitorState,
     Notification, Reply, Request, ServerMsg, Snapshot, SourceState,
 };
 use crate::store::{Location, LocationId, SavedDevice};
@@ -60,6 +61,28 @@ pub struct UiState {
     /// [`GLOBAL_GROUP`].
     #[serde(default)]
     pub collapsed_variables: std::collections::BTreeSet<String>,
+    /// The levels shown in the notifications panel; `None`: from error to
+    /// the daemon's `window_level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_levels: Option<std::collections::BTreeSet<Level>>,
+    /// The notification sources hidden, by kind (e.g. `Automation` for
+    /// `Automation · Hall/Motion`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub hidden_sources: std::collections::BTreeSet<String>,
+}
+
+/// A row of the notification filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterRow {
+    Level(Level),
+    /// A kind of source, e.g. `Automation` or `Monitor`.
+    Source(String),
+}
+
+/// The kind of a notification's source: the part before ` · ` (e.g.
+/// `Automation` for `Automation · Hall/Motion`).
+pub fn source_kind(source: &str) -> &str {
+    source.split(" · ").next().unwrap_or(source)
 }
 
 /// The variable box's group of global variables.
@@ -92,7 +115,7 @@ pub enum Screen {
     Available,
     MyDevices,
     Locations,
-    Batteries,
+    Monitors,
     History,
     Automations,
 }
@@ -145,9 +168,9 @@ impl SortColumn {
     }
 }
 
-/// A column the Battery monitor screen can be sorted by.
+/// A column the Monitors screen can be sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BatteryColumn {
+pub enum MonitorColumn {
     Device,
     Location,
     Value,
@@ -156,24 +179,24 @@ pub enum BatteryColumn {
     Profile,
 }
 
-impl BatteryColumn {
-    pub const ALL: [BatteryColumn; 6] = [
-        BatteryColumn::Device,
-        BatteryColumn::Location,
-        BatteryColumn::Value,
-        BatteryColumn::Level,
-        BatteryColumn::Notify,
-        BatteryColumn::Profile,
+impl MonitorColumn {
+    pub const ALL: [MonitorColumn; 6] = [
+        MonitorColumn::Device,
+        MonitorColumn::Location,
+        MonitorColumn::Value,
+        MonitorColumn::Level,
+        MonitorColumn::Notify,
+        MonitorColumn::Profile,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            BatteryColumn::Device => "Device",
-            BatteryColumn::Location => "Location",
-            BatteryColumn::Value => "Value",
-            BatteryColumn::Level => "Level",
-            BatteryColumn::Notify => "Notify",
-            BatteryColumn::Profile => "Profile",
+            MonitorColumn::Device => "Device",
+            MonitorColumn::Location => "Location",
+            MonitorColumn::Value => "Value",
+            MonitorColumn::Level => "Level",
+            MonitorColumn::Notify => "Notify",
+            MonitorColumn::Profile => "Profile",
         }
     }
 
@@ -183,10 +206,10 @@ impl BatteryColumn {
     }
 }
 
-/// How the Battery monitor screen is sorted.
+/// How the Monitors screen is sorted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatterySort {
-    pub column: BatteryColumn,
+pub struct MonitorSort {
+    pub column: MonitorColumn,
     pub ascending: bool,
 }
 
@@ -210,8 +233,8 @@ pub enum Target {
     Device(usize),
     /// A column header of the My devices list.
     DeviceColumn(SortColumn),
-    /// A column header of the Battery monitor screen.
-    BatteryColumn(BatteryColumn),
+    /// A column header of the Monitors screen.
+    MonitorColumn(MonitorColumn),
     /// A value row in the details panel.
     DetailValue {
         device_id: String,
@@ -227,8 +250,8 @@ pub enum Target {
     Location(usize),
     /// An entry of the location picker.
     PickerEntry(usize),
-    /// A row of the battery monitor list, in display order.
-    Battery(usize),
+    /// A row of the monitor list, in display order.
+    Monitor(usize),
     /// A rule of the Automations screen.
     Rule(usize),
     /// A variable of the Automations screen.
@@ -236,7 +259,9 @@ pub enum Target {
     /// A value in the list of an enumeration variable's values.
     VariableChoice(usize),
     /// An entry of the battery form's list popup (devices or profiles).
-    BatteryListEntry(usize),
+    MonitorListEntry(usize),
+    /// A row of the notification filter.
+    FilterRow(usize),
     /// A notification on the main menu, in display order (newest first).
     Notification(usize),
 }
@@ -457,7 +482,7 @@ pub struct MenuItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Configuration,
-    Batteries,
+    Monitors,
     Automations,
     Quit,
 }
@@ -465,7 +490,7 @@ pub enum MenuAction {
 /// All main menu entries; [`App::menu`] leaves out those that are off.
 pub const MENU: [(&str, MenuAction); 4] = [
     ("Configuration", MenuAction::Configuration),
-    ("Battery monitor", MenuAction::Batteries),
+    ("Monitors", MenuAction::Monitors),
     ("Automations", MenuAction::Automations),
     ("Quit", MenuAction::Quit),
 ];
@@ -492,72 +517,135 @@ enum Confirm {
     Location(LocationId),
     /// A device of My devices, by ID.
     Device(String),
-    /// A battery monitor: device ID and key.
-    Battery(String, String),
+    /// A monitor: device ID and key.
+    Monitor(String, String),
 }
 
-/// The fields of the battery monitor form.
+/// The fields of the monitor form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BatteryField {
+pub enum MonitorField {
+    /// Battery or generic.
+    Type,
     Device,
     Key,
+    /// Battery monitors only.
     Profile,
-    /// The level (%) to notify below; empty for off.
-    Notify,
+    /// Below, above or is (generic monitors only; batteries are below).
+    When,
+    /// The level (%) or value to notify at; empty for off.
+    Threshold,
+    /// The notification's level.
+    Level,
+    Margin,
+    /// How long without a report before notifying; empty for off.
+    Silent,
+    /// The level of that notification.
+    SilentLevel,
+    Text,
 }
 
-impl BatteryField {
-    const ALL: [BatteryField; 4] = [
-        BatteryField::Device,
-        BatteryField::Key,
-        BatteryField::Profile,
-        BatteryField::Notify,
-    ];
+impl MonitorField {
+    /// The fields of a monitor of `kind`, in order.
+    pub fn all(kind: MonitorKind) -> &'static [MonitorField] {
+        use MonitorField::*;
+        match kind {
+            MonitorKind::Battery => &[
+                Type,
+                Device,
+                Key,
+                Profile,
+                Threshold,
+                Level,
+                Margin,
+                Silent,
+                SilentLevel,
+                Text,
+            ],
+            MonitorKind::Generic => &[
+                Type,
+                Device,
+                Key,
+                When,
+                Threshold,
+                Level,
+                Margin,
+                Silent,
+                SilentLevel,
+                Text,
+            ],
+        }
+    }
 
-    fn step(self, forward: bool) -> Self {
-        let i = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
-        let n = Self::ALL.len();
-        Self::ALL[if forward {
+    fn step(self, kind: MonitorKind, forward: bool) -> Self {
+        let all = Self::all(kind);
+        let i = all.iter().position(|&f| f == self).unwrap_or(0);
+        let n = all.len();
+        all[if forward {
             (i + 1) % n
         } else {
             (i + n - 1) % n
         }]
     }
+
+    /// Fields typed into (the others are chosen).
+    pub fn is_text(self) -> bool {
+        matches!(
+            self,
+            MonitorField::Key
+                | MonitorField::Threshold
+                | MonitorField::Margin
+                | MonitorField::Silent
+                | MonitorField::Text
+        )
+    }
 }
 
-/// The dialog to add or change a battery monitor.
+/// The dialog to add or change a monitor.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BatteryForm {
+pub struct MonitorForm {
     /// The monitor being changed (device ID, key); `None` when adding.
     pub replace: Option<(String, String)>,
     /// The devices to choose from (My devices, by name), by ID.
     pub devices: Vec<String>,
     pub device: usize,
+    pub kind: MonitorKind,
     pub key: String,
     /// The battery profile's name.
     pub profile: String,
-    /// The level (%) to notify below, as typed; empty for off.
-    pub notify: String,
-    pub field: BatteryField,
+    pub when: Condition,
+    /// The level (%) or value to notify at, as typed; empty for off.
+    pub threshold: String,
+    pub level: Level,
+    /// As typed; empty for the default.
+    pub margin: String,
+    /// The notification's text; empty for the usual one.
+    pub text: String,
+    /// How long without a report before notifying, as typed (`24h`).
+    pub silent: String,
+    pub silent_level: Level,
+    pub field: MonitorField,
     /// The list popup that is open, if any.
     pub list: Option<FormList>,
     pub error: Option<String>,
     pub saving: bool,
 }
 
-/// A list popup of the battery form: the devices or the profiles, with
+/// A list popup of the monitor form: the devices or the profiles, with
 /// entry `index` highlighted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormList {
-    pub field: BatteryField,
+    pub field: MonitorField,
     pub index: usize,
 }
 
-impl BatteryForm {
+impl MonitorForm {
     pub fn device_id(&self) -> &str {
         &self.devices[self.device]
     }
 }
+
+/// The levels a monitor can notify at, most severe first.
+pub const MONITOR_LEVELS: [Level; 3] = [Level::Error, Level::Warn, Level::Info];
 
 /// What to do with the answer to a request.
 #[derive(Debug, Clone, PartialEq)]
@@ -566,7 +654,7 @@ enum Pending {
     /// The naming dialog's request.
     Naming,
     Notice,
-    BatteryForm,
+    MonitorForm,
     /// History of `device_id`; `wanted` is the value asked for when opening.
     History {
         device_id: String,
@@ -606,12 +694,12 @@ pub struct App {
     pub nodes: BTreeMap<String, Node>,
     pub selected: Vec<SavedDevice>,
     pub locations: Vec<Location>,
-    pub batteries: Vec<BatteryMonitor>,
+    pub monitors: Vec<Monitor>,
     pub battery_profiles: BatteryProfiles,
     /// The monitors' levels, worked out by the daemon.
-    pub battery_levels: Vec<BatteryLevel>,
-    /// The battery monitor is on in the daemon's config.
-    pub batteries_enabled: bool,
+    pub monitor_states: Vec<MonitorState>,
+    /// Monitors are on in the daemon's config.
+    pub monitors_enabled: bool,
     /// The automation rules and their states (same order).
     pub automations: Automations,
     pub rule_states: Vec<RuleState>,
@@ -627,6 +715,8 @@ pub struct App {
     pub rules_scroll: u16,
     /// The automations' variables, by name...
     pub variables: Vec<(String, Value)>,
+    /// The values of each device that can be set (by its mapper), by ID.
+    pub controls: BTreeMap<String, Vec<crate::model::ValueSpec>>,
     /// ...whether the Automations screen's keys go to the variables list...
     pub variables_focused: bool,
     /// ...its selected entry...
@@ -646,10 +736,11 @@ pub struct App {
     pub notifications_index: usize,
     /// ...and whether the main menu's keys go to the notifications.
     pub notifications_focused: bool,
-    /// The least important notifications shown (`l` changes it)...
-    pub notification_level: Level,
-    /// ...and whether the user did (else it follows the daemon's config).
-    notification_level_chosen: bool,
+    /// The daemon's `window_level`: the least important notifications
+    /// shown until levels are chosen.
+    pub window_level: Level,
+    /// The notification filter popup, open at this row.
+    pub notification_filter: Option<usize>,
     pub message_count: u64,
     /// The daemon's history backend, `None` when history is off.
     pub history_backend: Option<String>,
@@ -665,7 +756,7 @@ pub struct App {
     /// The Values box's first shown row (kept by drawing).
     pub values_offset: std::cell::Cell<usize>,
     pub devices_sort: DeviceSort,
-    pub batteries_sort: BatterySort,
+    pub monitors_sort: MonitorSort,
     pub filter: String,
     pub filtering: bool,
     pub notice: Option<String>,
@@ -677,12 +768,15 @@ pub struct App {
     pub history_devices: Option<usize>,
     pub picker: Option<Picker>,
     /// Selected row of the battery monitor list, in display order.
-    pub batteries_index: usize,
-    pub battery_form: Option<BatteryForm>,
+    pub monitors_index: usize,
+    pub monitor_form: Option<MonitorForm>,
     /// Selected entry of the Locations list.
     pub locations_index: usize,
     /// A location the user pressed `d` on once; the second `d` removes it.
     confirm_remove: Option<Confirm>,
+    /// A rule whose running delay `c` would end, waiting for `y` (any
+    /// other key keeps the delay): one stray key mustn't switch a light.
+    pub confirm_timer: Option<String>,
     /// The last graph range picked, used for the next graph.
     pub history_range: usize,
     /// Clickable areas of the last drawn frame.
@@ -707,10 +801,10 @@ impl App {
             nodes: BTreeMap::new(),
             selected: Vec::new(),
             locations: Vec::new(),
-            batteries: Vec::new(),
+            monitors: Vec::new(),
             battery_profiles: BatteryProfiles::default(),
-            battery_levels: Vec::new(),
-            batteries_enabled: false,
+            monitor_states: Vec::new(),
+            monitors_enabled: false,
             automations: Automations::default(),
             rule_states: Vec::new(),
             trigger_states: Vec::new(),
@@ -719,6 +813,7 @@ impl App {
             rules_map: false,
             rules_scroll: 0,
             variables: Vec::new(),
+            controls: BTreeMap::new(),
             variables_focused: false,
             variables_index: 0,
             variable_edit: None,
@@ -729,10 +824,10 @@ impl App {
             notifications: Vec::new(),
             notifications_index: 0,
             notifications_focused: false,
-            notification_level: Level::Info,
-            notification_level_chosen: false,
-            batteries_index: 0,
-            battery_form: None,
+            window_level: Level::Info,
+            notification_filter: None,
+            monitors_index: 0,
+            monitor_form: None,
             message_count: 0,
             history_backend: None,
             focus: Pane::Available,
@@ -742,8 +837,8 @@ impl App {
             values_focused: false,
             values_index: 0,
             values_offset: Default::default(),
-            batteries_sort: BatterySort {
-                column: BatteryColumn::Level,
+            monitors_sort: MonitorSort {
+                column: MonitorColumn::Level,
                 ascending: true,
             },
             devices_sort: DeviceSort {
@@ -760,6 +855,7 @@ impl App {
             picker: None,
             locations_index: 0,
             confirm_remove: None,
+            confirm_timer: None,
             history_range: DEFAULT_RANGE,
             hits: RefCell::new(Vec::new()),
             should_quit: false,
@@ -795,7 +891,7 @@ impl App {
                 Screen::MainMenu
                 | Screen::Configuration
                 | Screen::Locations
-                | Screen::Batteries
+                | Screen::Monitors
                 | Screen::History
                 | Screen::Automations,
                 _,
@@ -816,7 +912,11 @@ impl App {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.outbox.push(ClientMsg { id, request });
+        self.outbox.push(ClientMsg {
+            id,
+            request,
+            from: None,
+        });
         self.pending.insert(id, pending);
         Some(id)
     }
@@ -871,21 +971,20 @@ impl App {
             .collect();
         self.selected = snapshot.devices;
         self.locations = snapshot.locations;
-        self.batteries = snapshot.batteries;
+        self.monitors = snapshot.monitors;
         self.battery_profiles = snapshot.battery_profiles;
-        self.battery_levels = snapshot.battery_levels;
-        self.batteries_enabled = snapshot.batteries_enabled;
-        if !self.batteries_enabled && self.screen == Screen::Batteries {
+        self.monitor_states = snapshot.monitor_states;
+        self.monitors_enabled = snapshot.monitors_enabled;
+        if !self.monitors_enabled && self.screen == Screen::Monitors {
             self.screen = Screen::MainMenu;
         }
         self.notifications = snapshot.notifications;
-        if !self.notification_level_chosen {
-            self.notification_level = snapshot.window_level;
-        }
+        self.window_level = snapshot.window_level;
         self.automations = snapshot.automations;
         self.rule_states = snapshot.rule_states;
         self.trigger_states = snapshot.trigger_states;
         self.variables = snapshot.variables;
+        self.controls = snapshot.controls;
         self.history_backend = snapshot.history;
         self.synced = true;
         if self.screen == Screen::History {
@@ -913,11 +1012,13 @@ impl App {
             Event::Values {
                 id,
                 last_seen,
+                last_report,
                 online,
                 values,
             } => {
                 if let Some(node) = self.nodes.get_mut(&id) {
                     node.last_seen = last_seen;
+                    node.last_report = last_report;
                     node.online = online;
                     node.topics
                         .extend(values.iter().map(|(_, p)| p.topic.clone()));
@@ -926,9 +1027,9 @@ impl App {
             }
             Event::Devices(devices) => self.selected = devices,
             Event::Locations(locations) => self.locations = locations,
-            Event::Batteries(batteries) => self.batteries = batteries,
+            Event::Monitors(monitors) => self.monitors = monitors,
             Event::BatteryProfiles(profiles) => self.battery_profiles = profiles,
-            Event::BatteryLevels(levels) => self.battery_levels = levels,
+            Event::MonitorStates(levels) => self.monitor_states = levels,
             Event::Notifications(notifications) => self.notifications = notifications,
             Event::Automations(automations) => self.automations = automations,
             Event::RuleStates(states) => self.rule_states = states,
@@ -943,6 +1044,7 @@ impl App {
                 self.trigger_states = states;
             }
             Event::Variables(variables) => self.variables = variables,
+            Event::Controls(controls) => self.controls = controls,
             Event::MessageCount(n) => self.message_count = n,
         }
     }
@@ -964,13 +1066,13 @@ impl App {
                 _ => self.notice = Some(e),
             },
             (Pending::Notice, Ok(Reply::Done(message))) => self.notice = Some(message),
-            (Pending::BatteryForm, Ok(Reply::Done(message))) => {
-                if self.battery_form.as_ref().is_some_and(|f| f.saving) {
-                    self.battery_form = None;
+            (Pending::MonitorForm, Ok(Reply::Done(message))) => {
+                if self.monitor_form.as_ref().is_some_and(|f| f.saving) {
+                    self.monitor_form = None;
                 }
                 self.notice = Some(message);
             }
-            (Pending::BatteryForm, Err(e)) => match &mut self.battery_form {
+            (Pending::MonitorForm, Err(e)) => match &mut self.monitor_form {
                 Some(form) if form.saving => {
                     form.saving = false;
                     form.error = Some(e);
@@ -1058,12 +1160,26 @@ impl App {
             self.variable_choice_key(key.code);
             return;
         }
-        if self.battery_form.is_some() {
-            self.battery_form_key(key);
+        if self.monitor_form.is_some() {
+            self.monitor_form_key(key);
+            return;
+        }
+        if self.notification_filter.is_some() {
+            self.filter_key(key.code);
             return;
         }
         if self.device_control.is_some() {
             self.device_control_key(key);
+            return;
+        }
+        if let Some(rule) = self.confirm_timer.take() {
+            if key.code == KeyCode::Char('y')
+                && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+            {
+                self.send(Request::CancelTimer { rule }, Pending::Notice);
+            } else {
+                self.notice = Some("The delay keeps running".into());
+            }
             return;
         }
         let confirm = self.confirm_remove.take();
@@ -1073,7 +1189,7 @@ impl App {
             Screen::Available => self.available_key(key.code, confirm),
             Screen::MyDevices => self.devices_key(key.code, confirm),
             Screen::Locations => self.locations_key(key.code, confirm),
-            Screen::Batteries => self.batteries_key(key.code, confirm),
+            Screen::Monitors => self.monitors_key(key.code, confirm),
             Screen::History => self.history_key(key.code),
             Screen::Automations => self.automations_key(key.code),
         }
@@ -1088,25 +1204,32 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, event: MouseEvent) {
+        if self.confirm_timer.is_some() {
+            if matches!(event.kind, MouseEventKind::Down(_)) {
+                self.confirm_timer = None;
+                self.notice = Some("The delay keeps running".into());
+            }
+            return;
+        }
         if self.naming.is_some() || self.device_control.is_some() {
             return;
         }
-        if let Some(form) = &mut self.battery_form {
+        if let Some(form) = &mut self.monitor_form {
             // Only the device list takes the mouse; a click outside closes it.
             if form.list.is_none() {
                 return;
             }
             let position = Position::new(event.column, event.row);
             let hit = self.hits.borrow().iter().find_map(|h| match h.target {
-                Target::BatteryListEntry(i) if h.area.contains(position) => Some(i),
+                Target::MonitorListEntry(i) if h.area.contains(position) => Some(i),
                 _ => None,
             });
             match event.kind {
                 MouseEventKind::Down(MouseButton::Left) => match hit {
                     Some(i) => {
-                        let mut form = self.battery_form.take().unwrap();
+                        let mut form = self.monitor_form.take().unwrap();
                         self.choose_form_entry(&mut form, i);
-                        self.battery_form = Some(form);
+                        self.monitor_form = Some(form);
                     }
                     None => form.list = None,
                 },
@@ -1204,7 +1327,7 @@ impl App {
                 self.after_device_move(before);
             }
             Target::DeviceColumn(column) => self.sort_devices_by(column),
-            Target::BatteryColumn(column) => self.sort_batteries_by(column),
+            Target::MonitorColumn(column) => self.sort_monitors_by(column),
             Target::DetailValue { device_id, key } => self.open_history_for(&device_id, Some(&key)),
             Target::HistoryValue(i) => {
                 if let Some(view) = &mut self.history_view {
@@ -1219,7 +1342,7 @@ impl App {
             Target::HistoryRange(i) => self.set_range(i),
             Target::HistoryDevice(i) => self.choose_history_device(i),
             Target::Location(i) => self.locations_index = i,
-            Target::Battery(i) => self.batteries_index = i,
+            Target::Monitor(i) => self.monitors_index = i,
             Target::Rule(i) => {
                 self.variables_focused = false;
                 self.rules_index = i;
@@ -1237,7 +1360,11 @@ impl App {
                 }
             }
             Target::VariableChoice(i) => self.choose_variable_value(i),
-            Target::BatteryListEntry(_) => {}
+            Target::MonitorListEntry(_) => {}
+            Target::FilterRow(i) => {
+                self.notification_filter = Some(i);
+                self.toggle_filter_row(i);
+            }
             Target::PickerEntry(i) => {
                 if let Some(picker) = &mut self.picker {
                     picker.index = i;
@@ -1275,31 +1402,124 @@ impl App {
                     self.activate(i);
                 }
             }
-            KeyCode::Char('l') => self.next_notification_level(),
+            KeyCode::Char('f') => self.notification_filter = Some(0),
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             _ => {}
         }
     }
 
-    /// The notifications shown (those at the chosen level or more
-    /// important), in display order: newest first.
+    /// The notifications shown (at the chosen levels, from sources that
+    /// aren't hidden), in display order: newest first.
     pub fn notification_order(&self) -> Vec<&Notification> {
+        let levels = self.shown_levels();
         self.notifications
             .iter()
             .rev()
-            .filter(|n| n.level <= self.notification_level)
+            .filter(|n| levels.contains(&n.level))
+            .filter(|n| {
+                !self
+                    .ui_state
+                    .hidden_sources
+                    .contains(source_kind(&n.source))
+            })
             .collect()
     }
 
-    /// Shows one level more detail (after trace: errors only).
-    fn next_notification_level(&mut self) {
-        self.notification_level = self.notification_level.next();
-        self.notification_level_chosen = true;
+    /// The levels shown in the notifications panel.
+    pub fn shown_levels(&self) -> std::collections::BTreeSet<Level> {
+        match &self.ui_state.notification_levels {
+            Some(levels) => levels.clone(),
+            None => Level::ALL
+                .into_iter()
+                .filter(|l| *l <= self.window_level)
+                .collect(),
+        }
+    }
+
+    /// The rows of the notification filter: the levels, then the kinds of
+    /// source there are (or that are hidden), by name.
+    pub fn filter_rows(&self) -> Vec<FilterRow> {
+        let mut sources: std::collections::BTreeSet<String> = self
+            .notifications
+            .iter()
+            .map(|n| source_kind(&n.source).to_string())
+            .collect();
+        sources.extend(self.ui_state.hidden_sources.iter().cloned());
+        Level::ALL
+            .into_iter()
+            .map(FilterRow::Level)
+            .chain(sources.into_iter().map(FilterRow::Source))
+            .collect()
+    }
+
+    /// Whether a filter row is ticked (shown).
+    pub fn filter_shows(&self, row: &FilterRow) -> bool {
+        match row {
+            FilterRow::Level(l) => self.shown_levels().contains(l),
+            FilterRow::Source(s) => !self.ui_state.hidden_sources.contains(s),
+        }
+    }
+
+    /// How many notifications a filter row is about.
+    pub fn filter_count(&self, row: &FilterRow) -> usize {
+        self.notifications
+            .iter()
+            .filter(|n| match row {
+                FilterRow::Level(l) => n.level == *l,
+                FilterRow::Source(s) => source_kind(&n.source) == s,
+            })
+            .count()
+    }
+
+    /// Shows or hides the notifications of filter row `i`; remembered.
+    fn toggle_filter_row(&mut self, i: usize) {
+        match self.filter_rows().get(i) {
+            Some(FilterRow::Level(l)) => {
+                let mut levels = self.shown_levels();
+                if !levels.remove(l) {
+                    levels.insert(*l);
+                }
+                self.ui_state.notification_levels = Some(levels);
+            }
+            Some(FilterRow::Source(s)) => {
+                if !self.ui_state.hidden_sources.remove(s) {
+                    self.ui_state.hidden_sources.insert(s.clone());
+                }
+            }
+            None => return,
+        }
         self.notifications_index = 0;
-        self.notice = Some(format!(
-            "Showing notifications at level {} and above",
-            self.notification_level.name()
-        ));
+        self.save_ui_state();
+    }
+
+    fn filter_key(&mut self, code: KeyCode) {
+        let Some(index) = self.notification_filter else {
+            return;
+        };
+        let last = self.filter_rows().len().saturating_sub(1);
+        match code {
+            KeyCode::Esc | KeyCode::Char('f') | KeyCode::Enter => self.notification_filter = None,
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.notification_filter = Some(index.saturating_sub(1))
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.notification_filter = Some((index + 1).min(last))
+            }
+            KeyCode::Char(' ') => self.toggle_filter_row(index),
+            KeyCode::Char(c @ '1'..='5') => {
+                let i = c as usize - '1' as usize;
+                self.notification_filter = Some(i);
+                self.toggle_filter_row(i);
+            }
+            KeyCode::Char('a') => {
+                self.ui_state.notification_levels = Some(Level::ALL.into_iter().collect());
+                self.ui_state.hidden_sources.clear();
+                self.notifications_index = 0;
+                self.save_ui_state();
+            }
+            _ => {}
+        }
     }
 
     fn notifications_key(&mut self, code: KeyCode) {
@@ -1314,29 +1534,20 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => self.notifications_index += 1,
             KeyCode::Char('d') | KeyCode::Delete if selected.is_some() => {
-                self.send(
-                    Request::DismissNotification {
-                        id: selected,
-                        level: None,
-                    },
-                    Pending::Notice,
-                );
+                let ids = selected.into_iter().collect();
+                self.send(Request::DismissNotification { ids }, Pending::Notice);
             }
+            // All of those shown.
             KeyCode::Char('D') => {
-                self.send(
-                    Request::DismissNotification {
-                        id: None,
-                        level: Some(self.notification_level),
-                    },
-                    Pending::Notice,
-                );
+                let ids = self.notification_order().iter().map(|n| n.id).collect();
+                self.send(Request::DismissNotification { ids }, Pending::Notice);
             }
             KeyCode::Char('z') => {
                 if let Some(id) = selected {
                     self.send(Request::SnoozeNotification { id }, Pending::Notice);
                 }
             }
-            KeyCode::Char('l') => self.next_notification_level(),
+            KeyCode::Char('f') => self.notification_filter = Some(0),
             KeyCode::Char('q') => self.should_quit = true,
             _ => {}
         }
@@ -1346,7 +1557,7 @@ impl App {
     pub fn menu(&self) -> Vec<(&'static str, MenuAction)> {
         MENU.iter()
             .copied()
-            .filter(|(_, action)| *action != MenuAction::Batteries || self.batteries_enabled)
+            .filter(|(_, action)| *action != MenuAction::Monitors || self.monitors_enabled)
             .collect()
     }
 
@@ -1356,7 +1567,7 @@ impl App {
         };
         match action {
             MenuAction::Configuration => self.screen = Screen::Configuration,
-            MenuAction::Batteries => self.screen = Screen::Batteries,
+            MenuAction::Monitors => self.screen = Screen::Monitors,
             MenuAction::Automations => {
                 self.screen = Screen::Automations;
                 // Start on a rule rather than on its (open) file's row.
@@ -1444,6 +1655,11 @@ impl App {
             KeyCode::Char(c @ ('r' | 'c')) => {
                 if let Some(AutomationEntry::Rule(i)) = self.selected_entry() {
                     let rule = self.automations.rules[i].name.clone();
+                    // Ending a running delay switches things at once: asked first.
+                    if c == 'c' && self.rule_state(&rule).is_some_and(|s| s.until.is_some()) {
+                        self.confirm_timer = Some(rule);
+                        return;
+                    }
                     let request = if c == 'r' {
                         Request::RestartTimer { rule }
                     } else {
@@ -2062,7 +2278,24 @@ impl App {
     /// The current value of `key` of a device named as in scripts: a
     /// device ID, "Location/Name" or a name only one device has.
     pub fn device_value(&self, spec: &str, key: &str) -> Option<&Value> {
-        let id = if self.nodes.contains_key(spec) {
+        let id = self.device_id(spec)?;
+        self.nodes.get(&id)?.properties.get(key).map(|p| &p.value)
+    }
+
+    /// Whether `key` of a device (as written in a script) is one of its
+    /// values, to compare with what a rule wants: not when its mapper only
+    /// takes it with others (e.g. `transition`).
+    pub fn is_device_value(&self, spec: &str, key: &str) -> bool {
+        match self.device_id(spec).and_then(|id| self.controls.get(&id)) {
+            Some(specs) => specs.iter().any(|s| s.key == key),
+            None => true,
+        }
+    }
+
+    /// The ID of a device as written in a script: an ID, "Location/Name" or
+    /// a name of one device.
+    fn device_id(&self, spec: &str) -> Option<String> {
+        Some(if self.nodes.contains_key(spec) {
             spec.to_string()
         } else {
             let label = |d: &SavedDevice| {
@@ -2088,24 +2321,13 @@ impl App {
                 ([d], _) | ([], [d]) => d.id.clone(),
                 _ => return None,
             }
-        };
-        self.nodes.get(&id)?.properties.get(key).map(|p| &p.value)
+        })
     }
 
-    /// The values of a device that can be set: those its catalog entry
-    /// marks writable.
+    /// The values of a device that can be set, as the daemon says (through
+    /// the device's mapper).
     pub fn settable_values(&self, device_id: &str) -> Vec<crate::model::ValueSpec> {
-        self.nodes
-            .get(device_id)
-            .and_then(|n| n.recognition.model.as_ref())
-            .map(|m| {
-                m.values
-                    .iter()
-                    .filter(|v| v.access.writable())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.controls.get(device_id).cloned().unwrap_or_default()
     }
 
     fn open_device_control(&mut self) {
@@ -2114,8 +2336,11 @@ impl App {
         };
         let id = device.id.clone();
         if self.settable_values(&id).is_empty() {
-            self.notice =
-                Some("The catalog doesn't know values of this device that can be set".into());
+            self.notice = Some(
+                "No values of this device can be set (no mapper is for it, or its catalog \
+                 entry has none that can be set)"
+                    .into(),
+            );
             return;
         }
         self.device_control = Some(DeviceControl {
@@ -2673,7 +2898,7 @@ impl App {
         self.avail_index = self.avail_index.min(last(self.available().len()));
         self.mine_index = self.mine_index.min(last(self.selected.len()));
         self.devices_index = self.devices_index.min(last(self.selected.len()));
-        self.batteries_index = self.batteries_index.min(last(self.batteries.len()));
+        self.monitors_index = self.monitors_index.min(last(self.monitors.len()));
         self.rules_index = self.rules_index.min(last(self.automation_entries().len()));
         self.variables_index = self
             .variables_index
@@ -2776,16 +3001,16 @@ impl App {
     // ----- Battery monitor -----
 
     /// What the daemon says about a monitor's level.
-    pub fn battery_state(&self, monitor: &BatteryMonitor) -> Option<&BatteryLevel> {
-        self.battery_levels
+    pub fn monitor_state(&self, monitor: &Monitor) -> Option<&MonitorState> {
+        self.monitor_states
             .iter()
             .find(|l| l.device_id == monitor.device_id && l.key == monitor.key)
     }
 
     /// The current value and level (%) of a monitor, if the device reported
     /// it and its profile could work out the level.
-    pub fn battery_level(&self, monitor: &BatteryMonitor) -> Option<(f64, f64)> {
-        let state = self.battery_state(monitor)?;
+    pub fn monitor_level(&self, monitor: &Monitor) -> Option<(f64, f64)> {
+        let state = self.monitor_state(monitor)?;
         Some((state.value?, state.percent?))
     }
 
@@ -2797,27 +3022,28 @@ impl App {
             .map_or(id.to_string(), |d| d.display_name().to_string())
     }
 
-    /// Battery monitors in display order (by `batteries_sort`; lowest
-    /// level first at the start), as indices into `batteries`. Monitors
+    /// Battery monitors in display order (by `monitors_sort`; lowest
+    /// level first at the start), as indices into `monitors`. Monitors
     /// without a level (or notify level) stay last in either direction.
-    pub fn battery_order(&self) -> Vec<usize> {
+    pub fn monitor_order(&self) -> Vec<usize> {
         use std::cmp::Ordering;
-        let sort = self.batteries_sort;
-        let mut order: Vec<usize> = (0..self.batteries.len()).collect();
-        let level = |i: usize| self.battery_level(&self.batteries[i]).map(|(_, p)| p);
-        let name = |i: usize| {
-            self.device_name(&self.batteries[i].device_id)
-                .to_lowercase()
+        let sort = self.monitors_sort;
+        let mut order: Vec<usize> = (0..self.monitors.len()).collect();
+        let level = |i: usize| self.monitor_level(&self.monitors[i]).map(|(_, p)| p);
+        let threshold = |i: usize| match self.monitors[i].threshold {
+            Some(crate::node::Value::Number(n)) => Some(n),
+            _ => None,
         };
+        let name = |i: usize| self.device_name(&self.monitors[i].device_id).to_lowercase();
         let text = |i: usize| {
-            let m = &self.batteries[i];
+            let m = &self.monitors[i];
             match sort.column {
-                BatteryColumn::Location => self
+                MonitorColumn::Location => self
                     .device_location(&m.device_id)
                     .unwrap_or_default()
                     .to_lowercase(),
-                BatteryColumn::Value => m.key.to_lowercase(),
-                BatteryColumn::Profile => m.profile.to_lowercase(),
+                MonitorColumn::Value => m.key.to_lowercase(),
+                MonitorColumn::Profile => m.profile.to_lowercase(),
                 _ => name(i),
             }
         };
@@ -2833,11 +3059,8 @@ impl App {
         };
         order.sort_by(|&a, &b| {
             let by_column = match sort.column {
-                BatteryColumn::Level => numbers(level(a), level(b)),
-                BatteryColumn::Notify => numbers(
-                    self.batteries[a].notify_below,
-                    self.batteries[b].notify_below,
-                ),
+                MonitorColumn::Level => numbers(level(a), level(b)),
+                MonitorColumn::Notify => numbers(threshold(a), threshold(b)),
                 _ => {
                     let o = text(a).cmp(&text(b));
                     if sort.ascending { o } else { o.reverse() }
@@ -2852,64 +3075,65 @@ impl App {
 
     /// Sorts the Battery monitor screen by `column`; the same column again
     /// reverses the order. The selected monitor stays selected.
-    fn sort_batteries_by(&mut self, column: BatteryColumn) {
+    fn sort_monitors_by(&mut self, column: MonitorColumn) {
         let keep = self
-            .selected_battery()
+            .selected_monitor()
             .map(|m| (m.device_id.clone(), m.key.clone()));
-        let sort = &mut self.batteries_sort;
+        let sort = &mut self.monitors_sort;
         if sort.column == column {
             sort.ascending = !sort.ascending;
         } else {
-            *sort = BatterySort {
+            *sort = MonitorSort {
                 column,
                 ascending: true,
             };
         }
         if let Some((device, key)) = keep
-            && let Some(i) = self.battery_order().iter().position(|&i| {
-                self.batteries[i].device_id == device && self.batteries[i].key == key
-            })
+            && let Some(i) = self
+                .monitor_order()
+                .iter()
+                .position(|&i| self.monitors[i].device_id == device && self.monitors[i].key == key)
         {
-            self.batteries_index = i;
+            self.monitors_index = i;
         }
     }
 
-    fn selected_battery(&self) -> Option<&BatteryMonitor> {
-        let order = self.battery_order();
-        order.get(self.batteries_index).map(|&i| &self.batteries[i])
+    fn selected_monitor(&self) -> Option<&Monitor> {
+        let order = self.monitor_order();
+        order.get(self.monitors_index).map(|&i| &self.monitors[i])
     }
 
-    fn batteries_key(&mut self, code: KeyCode, confirm: Option<Confirm>) {
+    fn monitors_key(&mut self, code: KeyCode, confirm: Option<Confirm>) {
         match code {
             KeyCode::Esc => self.screen = Screen::MainMenu,
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Up | KeyCode::Char('k') => {
-                self.batteries_index = self.batteries_index.saturating_sub(1)
+                self.monitors_index = self.monitors_index.saturating_sub(1)
             }
-            KeyCode::Down | KeyCode::Char('j') => self.batteries_index += 1,
-            KeyCode::Char('s') => self.sort_batteries_by(self.batteries_sort.column.next()),
-            KeyCode::Char('S') => self.sort_batteries_by(self.batteries_sort.column),
-            KeyCode::Char('a') => self.open_battery_form(None),
+            KeyCode::Down | KeyCode::Char('j') => self.monitors_index += 1,
+            KeyCode::Char('s') => self.sort_monitors_by(self.monitors_sort.column.next()),
+            KeyCode::Char('S') => self.sort_monitors_by(self.monitors_sort.column),
+            KeyCode::Char('a') => self.open_monitor_form(None),
             KeyCode::Char('e') | KeyCode::Enter => {
-                if let Some(monitor) = self.selected_battery().cloned() {
-                    self.open_battery_form(Some(monitor));
+                if let Some(monitor) = self.selected_monitor().cloned() {
+                    self.open_monitor_form(Some(monitor));
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete => {
-                let Some(m) = self.selected_battery().cloned() else {
+                let Some(m) = self.selected_monitor().cloned() else {
                     return;
                 };
-                let this = Confirm::Battery(m.device_id.clone(), m.key.clone());
+                let this = Confirm::Monitor(m.device_id.clone(), m.key.clone());
                 if confirm != Some(this.clone()) {
                     self.notice = Some(format!(
                         "Press d again to stop monitoring {} {}",
                         self.device_name(&m.device_id),
-                        m.key
+                        m.value_label()
                     ));
                     self.confirm_remove = Some(this);
                     return;
                 }
-                let request = Request::RemoveBattery {
+                let request = Request::RemoveMonitor {
                     device_id: m.device_id,
                     key: m.key,
                 };
@@ -2920,18 +3144,8 @@ impl App {
     }
 
     /// Opens the form to add a monitor, or to change `monitor`.
-    fn open_battery_form(&mut self, monitor: Option<BatteryMonitor>) {
-        // Devices that are monitored already aren't offered, except the one
-        // of the monitor being changed.
-        let editing = monitor.as_ref().map(|m| m.device_id.as_str());
-        let mut devices: Vec<&SavedDevice> = self
-            .selected
-            .iter()
-            .filter(|d| {
-                Some(d.id.as_str()) == editing
-                    || !self.batteries.iter().any(|b| b.device_id == d.id)
-            })
-            .collect();
+    fn open_monitor_form(&mut self, monitor: Option<Monitor>) {
+        let mut devices: Vec<&SavedDevice> = self.selected.iter().collect();
         devices.sort_by_key(|d| {
             (
                 d.display_name().to_lowercase(),
@@ -2940,21 +3154,24 @@ impl App {
         });
         let devices: Vec<String> = devices.into_iter().map(|d| d.id.clone()).collect();
         if devices.is_empty() {
-            self.notice = Some(if self.selected.is_empty() {
-                "Add devices to My devices first".into()
-            } else {
-                "All of My devices are monitored already".into()
-            });
+            self.notice = Some("Add devices to My devices first".into());
             return;
         }
-        let mut form = BatteryForm {
+        let mut form = MonitorForm {
             replace: None,
             devices,
             device: 0,
+            kind: MonitorKind::Battery,
             key: String::new(),
             profile: String::new(),
-            notify: String::new(),
-            field: BatteryField::Device,
+            when: Condition::Below,
+            threshold: String::new(),
+            level: Level::Warn,
+            margin: String::new(),
+            text: String::new(),
+            silent: String::new(),
+            silent_level: Level::Warn,
+            field: MonitorField::Type,
             list: None,
             error: None,
             saving: false,
@@ -2966,56 +3183,198 @@ impl App {
                     .iter()
                     .position(|d| *d == m.device_id)
                     .unwrap_or(0);
+                form.kind = m.kind;
                 form.key = m.key.clone();
                 form.profile = m.profile.clone();
-                form.notify = m
-                    .notify_below
+                form.when = m.when;
+                form.threshold = m
+                    .threshold
+                    .as_ref()
+                    .map(|v| self.value_label(&form, v))
+                    .unwrap_or_default();
+                form.level = m.level;
+                form.margin = m
+                    .margin
                     .map(|t| crate::node::Value::Number(t).to_string())
                     .unwrap_or_default();
-                // Monitors without a (known) profile get one suggested.
-                if self.battery_profile(&m.profile).is_none() {
+                form.text = m.text.clone().unwrap_or_default();
+                form.silent = m.silent_after.map(|p| p.to_string()).unwrap_or_default();
+                form.silent_level = m.silent_level;
+                form.field = MonitorField::Device;
+                // Battery monitors without a (known) profile get one suggested.
+                if m.kind == MonitorKind::Battery && self.battery_profile(&m.profile).is_none() {
                     self.suggest_battery_profile(&mut form);
                 }
                 form.replace = Some((m.device_id, m.key));
             }
-            None => {
-                // Start at the first device with a battery value.
-                let has_battery = |id: &String| {
-                    self.nodes.get(id).is_some_and(|n| {
-                        battery::candidate_keys(n)
-                            .iter()
-                            .any(|k| battery::is_battery_key(k))
-                    })
-                };
-                form.device = form.devices.iter().position(has_battery).unwrap_or(0);
-                self.pick_battery_key(&mut form, 0);
-                // Adding starts with choosing the device.
-                form.list = Some(FormList {
-                    field: BatteryField::Device,
-                    index: form.device,
-                });
+            None => self.start_kind(&mut form),
+        }
+        self.monitor_form = Some(form);
+    }
+
+    /// Starts the form over for its kind: a battery monitor at the first
+    /// device with a battery value that isn't monitored yet.
+    fn start_kind(&self, form: &mut MonitorForm) {
+        if form.kind == MonitorKind::Battery {
+            let fits = |id: &String| {
+                self.nodes.get(id).is_some_and(|n| {
+                    battery::candidate_keys(n)
+                        .iter()
+                        .any(|k| battery::is_battery_key(k))
+                }) && !self
+                    .monitors
+                    .iter()
+                    .any(|m| m.device_id == *id && m.kind == MonitorKind::Battery)
+            };
+            if let Some(i) = form.devices.iter().position(fits) {
+                form.device = i;
+            }
+            form.when = Condition::Below;
+            if form.threshold.trim().parse::<f64>().is_err() {
+                form.threshold.clear();
             }
         }
-        self.battery_form = Some(form);
+        self.pick_monitor_key(form, 0);
     }
 
-    /// The keys the form's device offers.
-    pub fn battery_keys(&self, form: &BatteryForm) -> Vec<String> {
-        self.nodes
-            .get(form.device_id())
-            .map(battery::candidate_keys)
-            .unwrap_or_default()
+    /// The keys the form's device offers: numbers for a battery monitor,
+    /// every value for a generic one.
+    pub fn monitor_keys(&self, form: &MonitorForm) -> Vec<String> {
+        self.keys_of(form.kind, form.device_id())
     }
 
-    /// Selects the `index`th key of the form's device, and suggests a profile.
-    fn pick_battery_key(&self, form: &mut BatteryForm, index: usize) {
-        let keys = self.battery_keys(form);
+    /// The keys a device offers for a monitor of `kind`.
+    pub fn keys_of(&self, kind: MonitorKind, id: &str) -> Vec<String> {
+        let Some(node) = self.nodes.get(id) else {
+            return Vec::new();
+        };
+        match kind {
+            MonitorKind::Battery => battery::candidate_keys(node),
+            MonitorKind::Generic => {
+                let mut keys: Vec<String> = node
+                    .recognition
+                    .values()
+                    .iter()
+                    .filter(|s| s.access.readable())
+                    .map(|s| s.key.clone())
+                    .collect();
+                for key in node.properties.keys() {
+                    if !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
+                }
+                // Last: none, for watching the device for silence only.
+                keys.push(String::new());
+                keys
+            }
+        }
+    }
+
+    /// Selects the `index`th key of the form's device, suggests a profile
+    /// (battery) and a fitting condition (generic).
+    fn pick_monitor_key(&self, form: &mut MonitorForm, index: usize) {
+        let keys = self.monitor_keys(form);
         form.key = keys.get(index).cloned().unwrap_or_default();
-        self.suggest_battery_profile(form);
+        match form.kind {
+            MonitorKind::Battery => self.suggest_battery_profile(form),
+            MonitorKind::Generic => self.fit_condition(form),
+        }
+    }
+
+    /// The model's description of the form's value, if any.
+    pub fn form_spec(&self, form: &MonitorForm) -> Option<&crate::model::ValueSpec> {
+        self.nodes
+            .get(form.device_id())?
+            .recognition
+            .model
+            .as_ref()?
+            .value(form.key.trim())
+    }
+
+    /// The form's value as the device reports it now.
+    pub fn form_reading(&self, form: &MonitorForm) -> Option<crate::node::Value> {
+        monitor::reading(self.nodes.get(form.device_id())?, form.key.trim())
+    }
+
+    /// The conditions the form's value can have: below, above and is for
+    /// numbers; is for the rest.
+    pub fn form_conditions(&self, form: &MonitorForm) -> &'static [Condition] {
+        if form.kind == MonitorKind::Battery {
+            &[Condition::Below]
+        } else if monitor::is_numeric(self.form_spec(form), self.form_reading(form).as_ref()) {
+            &[Condition::Below, Condition::Above, Condition::Is]
+        } else {
+            &[Condition::Is]
+        }
+    }
+
+    /// What "is" can be chosen from for the form's value (on/off, enum).
+    pub fn form_options(&self, form: &MonitorForm) -> Vec<crate::node::Value> {
+        monitor::is_options(self.form_spec(form), self.form_reading(form).as_ref())
+    }
+
+    /// A value as the form shows it: on/off by the model's labels.
+    pub fn value_label(&self, form: &MonitorForm, value: &crate::node::Value) -> String {
+        match (value, self.form_spec(form)) {
+            (crate::node::Value::Bool(b), Some(spec)) => spec.bool_label(*b).to_string(),
+            (crate::node::Value::Bool(true), None) => "on".into(),
+            (crate::node::Value::Bool(false), None) => "off".into(),
+            (v, _) => v.to_string(),
+        }
+    }
+
+    /// Keeps the condition one the value can have (a number without a
+    /// threshold yet starts at below); a changed condition starts without
+    /// a threshold.
+    fn fit_condition(&self, form: &mut MonitorForm) {
+        let conditions = self.form_conditions(form);
+        let unset = form.when == Condition::Is && form.threshold.trim().is_empty();
+        if !conditions.contains(&form.when) || (unset && conditions[0] != Condition::Is) {
+            form.when = conditions[0];
+            form.threshold.clear();
+        }
+    }
+
+    /// The typed threshold as a value, by the condition and the value's type.
+    fn form_threshold(&self, form: &MonitorForm) -> Result<Option<crate::node::Value>, String> {
+        use crate::node::Value;
+        let text = form.threshold.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let number = text.replace(',', ".").parse::<f64>();
+        match (form.kind, form.when) {
+            (MonitorKind::Battery, _) => number
+                .map(|n| Some(Value::Number(n)))
+                .map_err(|_| "Notify below must be a level from 1 to 99 %".into()),
+            (_, Condition::Below | Condition::Above) => number
+                .map(|n| Some(Value::Number(n)))
+                .map_err(|_| format!("Notify {} needs a number", form.when.name())),
+            (_, Condition::Is) => {
+                let options = self.form_options(form);
+                if let Some(v) = options.iter().find(|v| {
+                    self.value_label(form, v).eq_ignore_ascii_case(text)
+                        || v.to_string().eq_ignore_ascii_case(text)
+                }) {
+                    return Ok(Some(v.clone()));
+                }
+                if !options.is_empty() {
+                    let labels: Vec<String> =
+                        options.iter().map(|v| self.value_label(form, v)).collect();
+                    return Err(format!("Choose one of: {}", labels.join(", ")));
+                }
+                let numeric =
+                    monitor::is_numeric(self.form_spec(form), self.form_reading(form).as_ref());
+                Ok(Some(match number {
+                    Ok(n) if numeric => Value::Number(n),
+                    _ => Value::Text(text.to_string()),
+                }))
+            }
+        }
     }
 
     /// Sets the form's profile to the one suggested for its device and value.
-    fn suggest_battery_profile(&self, form: &mut BatteryForm) {
+    fn suggest_battery_profile(&self, form: &mut MonitorForm) {
         let id = form.device_id();
         let node = self.nodes.get(id);
         // The profile other monitors of the same model and value use.
@@ -3024,7 +3383,7 @@ impl App {
             Some((m.vendor.clone(), m.model.clone()))
         };
         let used = model(id).and_then(|this| {
-            self.batteries
+            self.monitors
                 .iter()
                 .filter(|b| b.device_id != id && b.key == form.key)
                 .filter(|b| self.battery_profile(&b.profile).is_some())
@@ -3045,10 +3404,10 @@ impl App {
     }
 
     /// Opens the list for `field` (devices or profiles) at its current entry.
-    fn open_form_list(&self, form: &mut BatteryForm, field: BatteryField) {
+    fn open_form_list(&self, form: &mut MonitorForm, field: MonitorField) {
         let index = match field {
-            BatteryField::Device => form.device,
-            BatteryField::Profile => {
+            MonitorField::Device => form.device,
+            MonitorField::Profile => {
                 let profiles = &self.battery_profiles.profiles;
                 if profiles.is_empty() {
                     let file = self
@@ -3064,22 +3423,22 @@ impl App {
                     .position(|p| p.name.eq_ignore_ascii_case(&form.profile))
                     .unwrap_or(0)
             }
-            BatteryField::Key | BatteryField::Notify => return,
+            _ => return,
         };
         form.list = Some(FormList { field, index });
     }
 
     /// How many entries the open list has.
-    pub fn form_list_len(&self, form: &BatteryForm) -> usize {
+    pub fn form_list_len(&self, form: &MonitorForm) -> usize {
         match form.list.map(|l| l.field) {
-            Some(BatteryField::Device) => form.devices.len(),
-            Some(BatteryField::Profile) => self.battery_profiles.profiles.len(),
+            Some(MonitorField::Device) => form.devices.len(),
+            Some(MonitorField::Profile) => self.battery_profiles.profiles.len(),
             _ => 0,
         }
     }
 
-    fn battery_form_key(&mut self, key: KeyEvent) {
-        let Some(mut form) = self.battery_form.take() else {
+    fn monitor_form_key(&mut self, key: KeyEvent) {
+        let Some(mut form) = self.monitor_form.take() else {
             return;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -3097,32 +3456,72 @@ impl App {
                 KeyCode::Enter | KeyCode::Char(' ') => self.choose_form_entry(&mut form, i),
                 _ => {}
             }
-            self.battery_form = Some(form);
+            self.monitor_form = Some(form);
             return;
         }
+        let up = key.code == KeyCode::Up;
+        let choose = matches!(key.code, KeyCode::Char(' ') | KeyCode::Up | KeyCode::Down);
         match key.code {
             KeyCode::Esc => return,
             _ if form.saving => {}
-            KeyCode::Tab => form.field = form.field.step(true),
-            KeyCode::BackTab => form.field = form.field.step(false),
+            KeyCode::Tab => form.field = form.field.step(form.kind, true),
+            KeyCode::BackTab => form.field = form.field.step(form.kind, false),
             // On the device and profile fields, Space/↑↓ open their list.
             // (Enter always saves.)
-            KeyCode::Char(' ') | KeyCode::Up | KeyCode::Down
-                if matches!(form.field, BatteryField::Device | BatteryField::Profile) =>
-            {
+            _ if choose && matches!(form.field, MonitorField::Device | MonitorField::Profile) => {
                 form.error = None;
                 let field = form.field;
                 self.open_form_list(&mut form, field);
-                self.battery_form = Some(form);
+                self.monitor_form = Some(form);
                 return;
             }
             KeyCode::Enter => {
-                self.battery_form = Some(form);
-                self.save_battery_form();
+                self.monitor_form = Some(form);
+                self.save_monitor_form();
                 return;
             }
-            KeyCode::Up | KeyCode::Down if form.field == BatteryField::Key => {
-                let keys = self.battery_keys(&form);
+            _ if choose && form.field == MonitorField::Type => {
+                form.kind = match form.kind {
+                    MonitorKind::Battery => MonitorKind::Generic,
+                    MonitorKind::Generic => MonitorKind::Battery,
+                };
+                if form.replace.is_none() {
+                    self.start_kind(&mut form);
+                } else if !self.monitor_keys(&form).contains(&form.key) {
+                    self.pick_monitor_key(&mut form, 0);
+                } else if form.kind == MonitorKind::Battery {
+                    form.when = Condition::Below;
+                    self.suggest_battery_profile(&mut form);
+                } else {
+                    self.fit_condition(&mut form);
+                }
+            }
+            _ if choose && form.field == MonitorField::When => {
+                let all = self.form_conditions(&form);
+                let i = all.iter().position(|c| *c == form.when).unwrap_or(0);
+                let next = all[(if up { i + all.len() - 1 } else { i + 1 }) % all.len()];
+                if (next == Condition::Is) != (form.when == Condition::Is) {
+                    form.threshold.clear();
+                }
+                form.when = next;
+            }
+            _ if choose
+                && matches!(form.field, MonitorField::Level | MonitorField::SilentLevel) =>
+            {
+                let level = match form.field {
+                    MonitorField::Level => &mut form.level,
+                    _ => &mut form.silent_level,
+                };
+                let i = MONITOR_LEVELS.iter().position(|l| l == level).unwrap_or(1);
+                let n = MONITOR_LEVELS.len();
+                *level = MONITOR_LEVELS[(if up { i + n - 1 } else { i + 1 }) % n];
+            }
+            // ↑↓ on the silence: 1h, 6h, 12h, 1d, 2d, 7d and off.
+            KeyCode::Up | KeyCode::Down if form.field == MonitorField::Silent => {
+                form.silent = step_silent(&form.silent, up);
+            }
+            KeyCode::Up | KeyCode::Down if form.field == MonitorField::Key => {
+                let keys = self.monitor_keys(&form);
                 if !keys.is_empty() {
                     let n = keys.len();
                     let at = keys.iter().position(|k| *k == form.key);
@@ -3131,22 +3530,29 @@ impl App {
                         (KeyCode::Up, Some(i)) => (i + n - 1) % n,
                         _ => 0,
                     };
-                    self.pick_battery_key(&mut form, next);
+                    self.pick_monitor_key(&mut form, next);
                 }
             }
-            // ↑↓ on the notify level: steps of 5 %, from off (empty).
-            KeyCode::Up | KeyCode::Down if form.field == BatteryField::Notify => {
-                form.notify = step_notify(&form.notify, key.code == KeyCode::Up);
+            KeyCode::Up | KeyCode::Down if form.field == MonitorField::Threshold => {
+                self.step_threshold(&mut form, up);
             }
             KeyCode::Char(c)
-                if form.field == BatteryField::Notify
-                    && !(c.is_ascii_digit() || c == '.')
+                if matches!(form.field, MonitorField::Margin)
+                    && !(c.is_ascii_digit() || c == '.' || c == ',')
+                    && !ctrl => {}
+            KeyCode::Char(c)
+                if form.field == MonitorField::Threshold
+                    && (form.kind == MonitorKind::Battery || form.when != Condition::Is)
+                    && !(c.is_ascii_digit() || matches!(c, '.' | ',' | '-'))
                     && !ctrl => {}
             code => {
-                let text = match form.field {
-                    BatteryField::Key => Some(&mut form.key),
-                    BatteryField::Notify => Some(&mut form.notify),
-                    BatteryField::Device | BatteryField::Profile => None,
+                let (text, max) = match form.field {
+                    MonitorField::Key => (Some(&mut form.key), MAX_NAME_LEN),
+                    MonitorField::Threshold => (Some(&mut form.threshold), MAX_NAME_LEN),
+                    MonitorField::Margin => (Some(&mut form.margin), MAX_NAME_LEN),
+                    MonitorField::Silent => (Some(&mut form.silent), MAX_NAME_LEN),
+                    MonitorField::Text => (Some(&mut form.text), MAX_MONITOR_TEXT),
+                    _ => (None, 0),
                 };
                 if let Some(text) = text {
                     match code {
@@ -3154,38 +3560,79 @@ impl App {
                             text.pop();
                         }
                         KeyCode::Char('u') if ctrl => text.clear(),
-                        KeyCode::Char(c) if !ctrl && text.chars().count() < MAX_NAME_LEN => {
-                            text.push(c)
-                        }
+                        KeyCode::Char(c) if !ctrl && text.chars().count() < max => text.push(c),
                         _ => {}
+                    }
+                    if form.field == MonitorField::Key && form.kind == MonitorKind::Generic {
+                        self.fit_condition(&mut form);
                     }
                 }
             }
         }
         form.error = None;
-        self.battery_form = Some(form);
+        self.monitor_form = Some(form);
+    }
+
+    /// ↑↓ on the threshold: battery levels by 5 %, the options of an on/off
+    /// or enum value, numbers by 1 (starting at the current value).
+    fn step_threshold(&self, form: &mut MonitorForm, up: bool) {
+        if form.kind == MonitorKind::Battery {
+            form.threshold = step_notify(&form.threshold, up);
+            return;
+        }
+        if form.when == Condition::Is {
+            let labels: Vec<String> = self
+                .form_options(form)
+                .iter()
+                .map(|v| self.value_label(form, v))
+                .collect();
+            if labels.is_empty() {
+                return;
+            }
+            let n = labels.len();
+            let at = labels
+                .iter()
+                .position(|l| l.eq_ignore_ascii_case(form.threshold.trim()));
+            let next = match at {
+                Some(i) if up => (i + n - 1) % n,
+                Some(i) => (i + 1) % n,
+                None => 0,
+            };
+            form.threshold = labels[next].clone();
+            return;
+        }
+        let now = form.threshold.trim().replace(',', ".").parse::<f64>().ok();
+        let next = match now {
+            Some(t) if up => t.floor() + 1.0,
+            Some(t) => t.ceil() - 1.0,
+            None => match self.form_reading(form) {
+                Some(crate::node::Value::Number(n)) => n.round(),
+                _ => 0.0,
+            },
+        };
+        form.threshold = crate::node::Value::Number(next).to_string();
     }
 
     /// Takes entry `index` of the open list. A new device gets its first
     /// value and a suggested profile, and the form moves on to the value.
-    fn choose_form_entry(&self, form: &mut BatteryForm, index: usize) {
+    fn choose_form_entry(&self, form: &mut MonitorForm, index: usize) {
         let Some(list) = form.list.take() else {
             return;
         };
         match list.field {
-            BatteryField::Device => {
+            MonitorField::Device => {
                 if index != form.device || form.key.is_empty() {
                     form.device = index;
-                    self.pick_battery_key(form, 0);
+                    self.pick_monitor_key(form, 0);
                 }
-                form.field = BatteryField::Key;
+                form.field = MonitorField::Key;
             }
-            BatteryField::Profile => {
+            MonitorField::Profile => {
                 if let Some(p) = self.battery_profiles.profiles.get(index) {
                     form.profile = p.name.clone();
                 }
             }
-            BatteryField::Key | BatteryField::Notify => {}
+            _ => {}
         }
         form.error = None;
     }
@@ -3206,36 +3653,58 @@ impl App {
     }
 
     /// Sends the monitor to the daemon.
-    fn save_battery_form(&mut self) {
-        let Some(form) = &mut self.battery_form else {
+    fn save_monitor_form(&mut self) {
+        let Some(form) = &self.monitor_form else {
             return;
         };
-        let notify_below = match form.notify.trim() {
-            "" => None,
-            text => match text.parse::<f64>() {
-                Ok(t) => Some(t),
-                Err(_) => {
-                    form.error = Some("Notify below must be a level from 1 to 99 %".into());
-                    return;
+        let monitor = self.form_threshold(form).and_then(|threshold| {
+            let margin = match form.margin.trim() {
+                "" => None,
+                text => Some(
+                    text.replace(',', ".")
+                        .parse::<f64>()
+                        .map_err(|_| "The margin must be a number".to_string())?,
+                ),
+            };
+            let silent_after = match form.silent.trim() {
+                "" => None,
+                text => Some(monitor::Period::parse(text)?),
+            };
+            let text = form.text.trim();
+            let monitor = Monitor {
+                kind: form.kind,
+                device_id: form.device_id().to_string(),
+                key: form.key.trim().to_string(),
+                profile: match form.kind {
+                    MonitorKind::Battery => form.profile.clone(),
+                    MonitorKind::Generic => String::new(),
+                },
+                when: form.when,
+                threshold,
+                level: form.level,
+                text: (!text.is_empty()).then(|| text.to_string()),
+                margin,
+                silent_after,
+                silent_level: form.silent_level,
+            };
+            monitor.validate()?;
+            Ok(monitor)
+        });
+        let monitor = match monitor {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(form) = &mut self.monitor_form {
+                    form.error = Some(e);
                 }
-            },
+                return;
+            }
         };
-        let monitor = BatteryMonitor {
-            device_id: form.device_id().to_string(),
-            key: form.key.trim().to_string(),
-            profile: form.profile.clone(),
-            notify_below,
-        };
-        if let Err(e) = monitor.validate() {
-            form.error = Some(e);
-            return;
-        }
-        let request = Request::SetBattery {
+        let request = Request::SetMonitor {
             monitor,
             replace: form.replace.clone(),
         };
-        let sent = self.send(request, Pending::BatteryForm).is_some();
-        if let Some(form) = &mut self.battery_form {
+        let sent = self.send(request, Pending::MonitorForm).is_some();
+        if let Some(form) = &mut self.monitor_form {
             form.saving = sent;
             form.error = (!sent).then(|| "Not connected to the daemon".into());
         }
@@ -3399,6 +3868,24 @@ fn matches_filter(node: &Node, filter: &str) -> bool {
     .any(|s| s.to_lowercase().contains(filter))
 }
 
+/// The silence one step up or down the ready-made periods from `text`:
+/// up from off starts at the shortest, down from it turns it off.
+fn step_silent(text: &str, up: bool) -> String {
+    let steps = monitor::Period::STEPS;
+    let now = monitor::Period::parse(text).ok().map(|p| p.minutes);
+    let next = match (now, up) {
+        (None, true) => Some(steps[0]),
+        (None, false) => None,
+        (Some(m), true) => steps.iter().copied().find(|&s| s > m).or(Some(m)),
+        (Some(m), false) => steps.iter().rev().copied().find(|&s| s < m),
+    };
+    next.map(|minutes| monitor::Period { minutes }.to_string())
+        .unwrap_or_default()
+}
+
+/// The longest notification text of a monitor.
+pub const MAX_MONITOR_TEXT: usize = 200;
+
 /// The notify level one step (5 %) up or down from `text`: up from off
 /// starts at 20 %, down from 5 % turns it off.
 fn step_notify(text: &str, up: bool) -> String {
@@ -3449,7 +3936,7 @@ mod tests {
         assert_eq!(t.app.screen, Screen::MainMenu);
         // The rest of the main menu.
         t.key(KeyCode::Char('2'));
-        assert_eq!(t.app.screen, Screen::Batteries);
+        assert_eq!(t.app.screen, Screen::Monitors);
         t.key(KeyCode::Esc);
         t.key(KeyCode::Char('3'));
         assert_eq!(t.app.screen, Screen::Automations);
@@ -3476,24 +3963,19 @@ mod tests {
                 })
                 .unwrap();
             t.hub
-                .request(Request::SetBattery {
-                    monitor: BatteryMonitor {
-                        device_id: id.into(),
-                        key: "battery".into(),
-                        profile: "Percent".into(),
-                        notify_below: notify,
-                    },
+                .request(Request::SetMonitor {
+                    monitor: Monitor::battery(id, "battery", "Percent", notify),
                     replace: None,
                 })
                 .unwrap();
         }
         t.pump();
-        t.app.screen = Screen::Batteries;
+        t.app.screen = Screen::Monitors;
         let names = |t: &Harness| -> Vec<String> {
             t.app
-                .battery_order()
+                .monitor_order()
                 .iter()
-                .map(|&i| t.app.device_name(&t.app.batteries[i].device_id))
+                .map(|&i| t.app.device_name(&t.app.monitors[i].device_id))
                 .collect()
         };
         // Lowest level first; no level last, also when reversed.
@@ -3503,11 +3985,11 @@ mod tests {
         t.key(KeyCode::Char('S'));
         assert_eq!(names(&t), ["Remote", "Sensor", "Clock"]);
         // s: next column (Notify), the selection follows its monitor.
-        t.app.batteries_index = 1; // Sensor
+        t.app.monitors_index = 1; // Sensor
         t.key(KeyCode::Char('s'));
-        assert_eq!(t.app.batteries_sort.column, BatteryColumn::Notify);
+        assert_eq!(t.app.monitors_sort.column, MonitorColumn::Notify);
         assert_eq!(names(&t), ["Remote", "Clock", "Sensor"]);
-        assert_eq!(t.app.selected_battery().unwrap().device_id, "plain:home/b");
+        assert_eq!(t.app.selected_monitor().unwrap().device_id, "plain:home/b");
         // Clicking the Device header sorts by name; again reverses.
         t.render(140, 20);
         let header = t
@@ -3515,7 +3997,7 @@ mod tests {
             .hits
             .borrow()
             .iter()
-            .find(|h| h.target == Target::BatteryColumn(BatteryColumn::Device))
+            .find(|h| h.target == Target::MonitorColumn(MonitorColumn::Device))
             .map(|h| h.area)
             .unwrap();
         let click = |t: &mut Harness| {
@@ -3546,13 +4028,8 @@ mod tests {
             })
             .unwrap();
         t.hub
-            .request(Request::SetBattery {
-                monitor: BatteryMonitor {
-                    device_id: "plain:home/a".into(),
-                    key: "battery".into(),
-                    profile: "Percent".into(),
-                    notify_below: Some(20.0),
-                },
+            .request(Request::SetMonitor {
+                monitor: Monitor::battery("plain:home/a", "battery", "Percent", Some(20.0)),
                 replace: None,
             })
             .unwrap();
@@ -3563,8 +4040,8 @@ mod tests {
                 .any(|n| n.text.starts_with("Battery low"))
         );
         // Off: no levels, the notification is withdrawn, no menu entry.
-        t.hub.use_batteries(false);
-        assert!(t.hub.battery_levels().is_empty());
+        t.hub.use_monitors(false);
+        assert!(t.hub.monitor_states().is_empty());
         assert!(
             t.hub
                 .notifications()
@@ -3582,7 +4059,7 @@ mod tests {
         t.key(KeyCode::Char('2'));
         assert_eq!(t.app.screen, Screen::Automations);
         // The monitor is kept for when it's turned on again.
-        assert_eq!(t.hub.snapshot().batteries.len(), 1);
+        assert_eq!(t.hub.snapshot().monitors.len(), 1);
     }
 
     #[test]
@@ -4290,27 +4767,36 @@ mod tests {
             .unwrap();
         t.pump();
         assert!(t.render(100, 30).contains("No notifications"));
-        t.key(KeyCode::Char('2')); // Battery monitor
+        t.key(KeyCode::Char('2')); // Monitors
         t.key(KeyCode::Char('a'));
+        assert_eq!(
+            t.app.monitor_form.as_ref().unwrap().field,
+            MonitorField::Type
+        );
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Char(' ')); // the device list
         t.key(KeyCode::Enter); // the device
         t.key(KeyCode::Tab);
         t.key(KeyCode::Tab);
         assert_eq!(
-            t.app.battery_form.as_ref().unwrap().field,
-            BatteryField::Notify
+            t.app.monitor_form.as_ref().unwrap().field,
+            MonitorField::Threshold
         );
-        assert!(t.render(100, 24).contains("Notify    off"));
+        assert!(t.render(100, 24).contains("Threshold off"));
         // ↑ starts at 20 %, steps of 5; typing works too.
         t.key(KeyCode::Up);
-        assert!(t.render(100, 24).contains("Notify    below 20_ %"));
+        assert!(t.render(100, 24).contains("Threshold below 20_ %"));
         t.key(KeyCode::Down);
-        assert_eq!(t.app.battery_form.as_ref().unwrap().notify, "15");
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().threshold, "15");
         t.clear_input();
         t.type_text("x2y5");
-        assert_eq!(t.app.battery_form.as_ref().unwrap().notify, "25");
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().threshold, "25");
         t.key(KeyCode::Enter);
-        assert!(t.app.battery_form.is_none());
-        assert_eq!(t.hub.batteries()[0].notify_below, Some(25.0));
+        assert!(t.app.monitor_form.is_none());
+        assert_eq!(
+            t.hub.monitors()[0].threshold,
+            Some(crate::node::Value::Number(25.0))
+        );
         assert!(t.render(140, 20).contains("< 25 %"));
 
         // Below 25 %: a notification on the main menu.
@@ -4361,11 +4847,12 @@ mod tests {
                 .unwrap();
         }
         t.pump();
-        t.key(KeyCode::Char('2')); // Battery monitor
-        assert_eq!(t.app.screen, Screen::Batteries);
-        assert!(t.render(100, 20).contains("No batteries monitored yet"));
+        t.key(KeyCode::Char('2')); // Monitors
+        assert_eq!(t.app.screen, Screen::Monitors);
+        assert!(t.render(100, 20).contains("Nothing monitored yet"));
 
-        // Adding opens the device list, at the device with a battery value.
+        // Adding starts at the type (battery) and the device with a battery
+        // value; Space on the device opens the list.
         t.hub
             .request(Request::SetLocation {
                 id: "plain:home/a".into(),
@@ -4386,11 +4873,14 @@ mod tests {
             .unwrap();
         t.pump();
         t.key(KeyCode::Char('a'));
-        let form = t.app.battery_form.as_ref().unwrap();
+        assert!(t.render(100, 24).contains("Type      battery ▾"));
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Char(' '));
+        let form = t.app.monitor_form.as_ref().unwrap();
         assert_eq!(
             form.list,
             Some(FormList {
-                field: BatteryField::Device,
+                field: MonitorField::Device,
                 index: 0
             })
         );
@@ -4404,9 +4894,9 @@ mod tests {
         );
         // Enter takes it, with its value and range 0–100, and moves on.
         t.key(KeyCode::Enter);
-        let form = t.app.battery_form.as_ref().unwrap();
+        let form = t.app.monitor_form.as_ref().unwrap();
         assert_eq!(form.list, None);
-        assert_eq!(form.field, BatteryField::Key);
+        assert_eq!(form.field, MonitorField::Key);
         assert_eq!(
             (form.device_id(), form.key.as_str()),
             ("plain:home/a", "battery")
@@ -4414,30 +4904,29 @@ mod tests {
         assert_eq!(form.profile, "Percent", "the model's 0–100 range");
         assert!(t.render(100, 24).contains("no location"));
         t.key(KeyCode::Enter);
-        assert!(t.app.battery_form.is_none());
-        assert_eq!(
-            t.app.notice.as_deref(),
-            Some("Monitoring the battery of Remote battery")
-        );
+        assert!(t.app.monitor_form.is_none());
+        assert_eq!(t.app.notice.as_deref(), Some("Monitoring Remote battery"));
 
         // The sensor's voltage, with a profile chosen from the list.
         t.key(KeyCode::Char('a'));
-        // Remote is monitored now, so only Sensor is offered.
+        // Remote's battery is monitored now, so the form starts at Sensor.
         assert_eq!(
-            t.app.battery_form.as_ref().unwrap().devices,
-            ["plain:home/b"]
+            t.app.monitor_form.as_ref().unwrap().device_id(),
+            "plain:home/b"
         );
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Char(' '));
         t.key(KeyCode::Down); // stays at the last
         t.key(KeyCode::Enter);
-        let form = t.app.battery_form.as_ref().unwrap();
+        let form = t.app.monitor_form.as_ref().unwrap();
         assert_eq!(form.device_id(), "plain:home/b");
         assert_eq!(form.key, "voltage", "voltage keys come before others");
         assert!(t.render(100, 24).contains("in Hall"));
         t.key(KeyCode::Down);
-        assert_eq!(t.app.battery_form.as_ref().unwrap().key, "temp");
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().key, "temp");
         t.key(KeyCode::Up);
         t.key(KeyCode::Tab);
-        assert_eq!(t.app.battery_form.as_ref().unwrap().profile, "Percent");
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().profile, "Percent");
         t.key(KeyCode::Char(' ')); // opens the profile list
         let screen = t.render(100, 24);
         assert!(screen.contains("Choose a battery profile"), "{screen}");
@@ -4451,30 +4940,33 @@ mod tests {
             t.key(KeyCode::Down);
         }
         t.key(KeyCode::Enter);
-        let form = t.app.battery_form.as_ref().unwrap();
+        let form = t.app.monitor_form.as_ref().unwrap();
         assert_eq!(form.profile, "2×AA/AAA alkaline (V)");
         assert_eq!(form.list, None);
         assert!(t.render(100, 24).contains("2 – 3"));
         // Enter saves from any field.
-        assert_eq!(form.field, BatteryField::Profile);
+        assert_eq!(form.field, MonitorField::Profile);
         t.key(KeyCode::Enter);
-        assert!(t.app.battery_form.is_none(), "{:?}", t.app.battery_form);
+        assert!(t.app.monitor_form.is_none(), "{:?}", t.app.monitor_form);
+        // The same value twice is refused.
         t.key(KeyCode::Char('a'));
-        assert!(t.app.battery_form.is_none());
-        assert_eq!(
-            t.app.notice.as_deref(),
-            Some("All of My devices are monitored already")
+        t.key(KeyCode::Enter);
+        let form = t.app.monitor_form.as_ref().unwrap();
+        assert!(
+            form.error.as_deref().unwrap().contains("already monitored"),
+            "{form:?}"
         );
+        t.key(KeyCode::Esc);
 
         // Lowest level first: Remote at 20 %, then Sensor at 80 %.
         let order: Vec<&str> = t
             .app
-            .battery_order()
+            .monitor_order()
             .iter()
-            .map(|&i| t.app.batteries[i].key.as_str())
+            .map(|&i| t.app.monitors[i].key.as_str())
             .collect();
         assert_eq!(order, ["battery", "voltage"]);
-        let screen = t.render(140, 20);
+        let screen = t.render(160, 20);
         assert!(
             screen.contains(" 20 %") && screen.contains(" 80 %"),
             "{screen}"
@@ -4487,24 +4979,129 @@ mod tests {
         assert!(t.render(120, 20).contains(" 95 %"));
 
         // Change the selected one (now Sensor, the lowest), then remove it.
-        t.app.batteries_index = 0;
+        t.app.monitors_index = 0;
         t.key(KeyCode::Char('e'));
-        let form = t.app.battery_form.as_ref().unwrap();
+        let form = t.app.monitor_form.as_ref().unwrap();
         assert_eq!(
             (form.key.as_str(), form.profile.as_str()),
             ("voltage", "2×AA/AAA alkaline (V)")
         );
-        assert_eq!(form.devices, ["plain:home/b"], "its own device only");
+        assert_eq!(form.device_id(), "plain:home/b");
         t.key(KeyCode::Esc);
         t.key(KeyCode::Char('d'));
-        assert_eq!(t.app.batteries.len(), 2);
+        assert_eq!(t.app.monitors.len(), 2);
         t.key(KeyCode::Char('d'));
-        assert_eq!(t.app.batteries.len(), 1);
-        assert_eq!(t.hub.batteries()[0].key, "battery");
+        assert_eq!(t.app.monitors.len(), 1);
+        assert_eq!(t.hub.monitors()[0].key, "battery");
         // A profile that has gone from the file is shown as missing.
         t.hub.set_profiles(battery::ProfileSet::none());
         t.pump();
-        assert!(t.render(120, 20).contains("no profile \"Percent\""));
+        let screen = t.render(140, 20);
+        assert!(screen.contains("no profile \"Percent\""), "{screen}");
+    }
+
+    #[test]
+    fn generic_monitors_are_added_in_the_form() {
+        let mut t = Harness::new();
+        t.message("home/d/open", b"false");
+        t.message("home/d/temp", b"21");
+        t.hub
+            .request(Request::AddDevice {
+                id: "plain:home/d".into(),
+                name: "Door".into(),
+                location: None,
+            })
+            .unwrap();
+        t.pump();
+        t.key(KeyCode::Char('2')); // Monitors
+        t.key(KeyCode::Char('a'));
+        t.key(KeyCode::Down); // generic
+        let form = t.app.monitor_form.as_ref().unwrap();
+        assert_eq!(form.kind, MonitorKind::Generic);
+        let screen = t.render(100, 24);
+        assert!(!screen.contains("Profile"), "{screen}");
+        assert!(screen.contains("Notify    "), "{screen}");
+        // The first value is on/off: only "is", chosen with ↑↓.
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Tab);
+        let form = t.app.monitor_form.as_ref().unwrap();
+        assert_eq!((form.key.as_str(), form.when), ("open", Condition::Is));
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Down);
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().when, Condition::Is);
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Down);
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().threshold, "on");
+        // The level: warn, then info.
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Down);
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().level, Level::Info);
+        t.key(KeyCode::Enter);
+        assert!(t.app.monitor_form.is_none(), "{:?}", t.app.monitor_form);
+        let m = &t.hub.monitors()[0];
+        assert_eq!(
+            (m.kind, m.when, &m.threshold, m.level, m.profile.as_str()),
+            (
+                MonitorKind::Generic,
+                Condition::Is,
+                &Some(crate::node::Value::Bool(true)),
+                Level::Info,
+                ""
+            )
+        );
+
+        // A number: below, above or is; ↑ starts at the value now.
+        t.key(KeyCode::Char('a'));
+        t.key(KeyCode::Down); // generic
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Down); // temp
+        t.key(KeyCode::Tab);
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().when, Condition::Below);
+        t.key(KeyCode::Down);
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().when, Condition::Above);
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Up);
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().threshold, "21");
+        t.type_text("x5");
+        t.key(KeyCode::Tab); // level
+        t.key(KeyCode::Tab); // margin
+        t.type_text("2");
+        t.key(KeyCode::Tab); // silent: ↑ starts at 1h, then 6h
+        t.key(KeyCode::Up);
+        t.key(KeyCode::Up);
+        assert_eq!(t.app.monitor_form.as_ref().unwrap().silent, "6h");
+        t.key(KeyCode::Tab); // its level
+        t.key(KeyCode::Up);
+        t.key(KeyCode::Tab);
+        t.type_text("Too warm: {value}");
+        t.key(KeyCode::Enter);
+        assert!(t.app.monitor_form.is_none(), "{:?}", t.app.monitor_form);
+        let m = &t.hub.monitors()[1];
+        assert_eq!(
+            (m.when, &m.threshold, m.margin, m.text.as_deref()),
+            (
+                Condition::Above,
+                &Some(crate::node::Value::Number(215.0)),
+                Some(2.0),
+                Some("Too warm: {value}")
+            )
+        );
+        assert_eq!(
+            (m.silent_after.map(|p| p.minutes), m.silent_level),
+            (Some(360), Level::Error)
+        );
+        let screen = t.render(140, 20);
+        assert!(screen.contains("> 215"), "{screen}");
+        assert!(
+            screen.contains("Reported") && screen.contains("s ago"),
+            "{screen}"
+        );
+        assert!(screen.contains("is on"), "{screen}");
+        t.message("home/d/open", b"true");
+        t.pump();
+        let screen = t.render(140, 20);
+        assert!(screen.contains("● notifying (info)"), "{screen}");
     }
 
     #[test]
@@ -4530,24 +5127,17 @@ mod tests {
         }
         // The second sensor is monitored already.
         t.hub
-            .request(Request::SetBattery {
-                monitor: BatteryMonitor {
-                    device_id: "z2m:0x02".into(),
-                    key: "voltage".into(),
-                    profile: "CR2032 (mV)".into(),
-                    notify_below: None,
-                },
+            .request(Request::SetMonitor {
+                monitor: Monitor::battery("z2m:0x02", "voltage", "CR2032 (mV)", None),
                 replace: None,
             })
             .unwrap();
         t.pump();
-        t.key(KeyCode::Char('2')); // Battery monitor
-        // The first sensor: voltage first, and the first mV profile.
+        t.key(KeyCode::Char('2')); // Monitors
+        // The first sensor: voltage first, and the first mV profile. It is
+        // the one whose battery isn't monitored yet.
         t.key(KeyCode::Char('a'));
-        // Only the sensor that isn't monitored yet is offered.
-        assert_eq!(t.app.battery_form.as_ref().unwrap().devices, ["z2m:0x01"]);
-        t.key(KeyCode::Enter);
-        let form = t.app.battery_form.as_ref().unwrap();
+        let form = t.app.monitor_form.as_ref().unwrap();
         assert_eq!(form.device_id(), "z2m:0x01");
         assert_eq!(
             (form.key.as_str(), form.profile.as_str()),
@@ -4556,35 +5146,31 @@ mod tests {
         t.key(KeyCode::Esc);
         // Once a sensor of that model uses another profile, it is offered.
         t.hub
-            .request(Request::SetBattery {
-                monitor: BatteryMonitor {
-                    device_id: "z2m:0x02".into(),
-                    key: "voltage".into(),
-                    profile: "CR2450 (mV)".into(),
-                    notify_below: None,
-                },
+            .request(Request::SetMonitor {
+                monitor: Monitor::battery("z2m:0x02", "voltage", "CR2450 (mV)", None),
                 replace: Some(("z2m:0x02".into(), "voltage".into())),
             })
             .unwrap();
         t.pump();
         t.key(KeyCode::Char('a'));
-        t.key(KeyCode::Enter);
-        let form = t.app.battery_form.as_ref().unwrap();
+        let form = t.app.monitor_form.as_ref().unwrap();
         assert_eq!(form.profile, "CR2450 (mV)");
         // Choose another profile from the list, then Enter saves it.
+        t.key(KeyCode::Tab);
+        t.key(KeyCode::Tab);
         t.key(KeyCode::Tab);
         t.key(KeyCode::Down); // opens the list
         t.key(KeyCode::Down);
         t.key(KeyCode::Enter); // takes the entry
         assert_eq!(
-            t.app.battery_form.as_ref().unwrap().profile,
+            t.app.monitor_form.as_ref().unwrap().profile,
             "2×AA/AAA alkaline (mV)"
         );
         t.key(KeyCode::Enter); // saves
-        assert!(t.app.battery_form.is_none(), "{:?}", t.app.battery_form);
+        assert!(t.app.monitor_form.is_none(), "{:?}", t.app.monitor_form);
         let saved = t
             .hub
-            .batteries()
+            .monitors()
             .iter()
             .find(|b| b.device_id == "z2m:0x01")
             .unwrap();

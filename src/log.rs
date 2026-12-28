@@ -59,12 +59,6 @@ impl Level {
             .into_iter()
             .find(|l| l.name().eq_ignore_ascii_case(text.trim()))
     }
-
-    /// The next level to show (one more detailed, then back to error).
-    pub fn next(self) -> Level {
-        let i = Level::ALL.iter().position(|l| *l == self).unwrap_or(0);
-        Level::ALL[(i + 1) % Level::ALL.len()]
-    }
 }
 
 /// The notification log file, rotated when it grows past `max_bytes` (the
@@ -332,10 +326,9 @@ mod tests {
     }
 
     #[test]
-    fn levels_cycle_and_parse() {
+    fn levels_parse() {
         assert_eq!(Level::parse(" WARN "), Some(Level::Warn));
         assert_eq!(Level::parse("loud"), None);
-        assert_eq!(Level::Trace.next(), Level::Error);
         assert!(Level::Error < Level::Debug);
     }
 }
