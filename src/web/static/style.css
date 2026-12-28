@@ -218,3 +218,30 @@ table.monitors td.now { white-space: nowrap; }
 .monitor-form .form-error { margin: 0 14px 10px; }
 .details .buttons .spacer { flex: 1; }
 .empty pre { margin: 10px 0 0; color: var(--text); }
+
+/* History */
+.history { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 900px) { .history { grid-template-columns: 1fr; } }
+.history-list .picker { padding: 10px 12px 0; }
+.history-list .picker select { width: 100%; }
+.history-list h3 { margin: 0; padding: 8px 12px; font-size: 13px; border-top: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+.history-list h3 .spacer { flex: 1; }
+ul.tree.keys li.entry, ul.tree.marks li.entry { display: flex; gap: 8px; align-items: center; }
+ul.tree.keys li.entry a, ul.tree.marks li.entry a { color: var(--text); text-decoration: none; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+ul.tree.keys .stats { font-size: 12px; }
+span.nobox { width: 13px; }
+.ranges { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.ranges .dim { margin-right: 6px; }
+.ranges button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+svg.graph { display: block; width: 100%; height: auto; padding: 4px 8px 6px; }
+svg.graph .line { fill: none; stroke: var(--cyan); stroke-width: 2; vector-effect: non-scaling-stroke; }
+svg.graph .grid { stroke: var(--line); stroke-width: 1; }
+svg.graph .tick { fill: var(--dim); font-size: 13px; }
+svg.graph .cursor { stroke: var(--dim); stroke-dasharray: 3 3; }
+svg.graph .hover { fill: var(--text); font-size: 14px; paint-order: stroke; stroke: var(--panel); stroke-width: 5px; }
+svg.graph .area { fill: transparent; cursor: crosshair; }
+table.changes td { white-space: nowrap; }
+.more { padding: 8px 14px 12px; }
+a.key { color: inherit; text-decoration: underline dotted; }
+a.key:hover { color: var(--cyan); }
+table.changes a, table.changes a:visited { color: var(--cyan); }

@@ -81,6 +81,18 @@ So far it has:
   monitor" opens the form for a new one. The form has the TUI's fields and
   suggestions (the device whose battery isn't monitored yet, the profile
   other monitors of the model use); −/+ step the threshold as `↑↓` do there.
+- **History** (when history is on): choose a device of My devices, then
+  **All values** (its newest 1000 changes) or one of its values (with how
+  many changes are stored and when it last changed). A value shows its graph
+  over a range (1h to 30d, or all; the last one is remembered): steps from
+  the value in effect at the start, thinned to the low and high of each time
+  slice; hovering shows the time and value. Below it its changes, newest
+  first, with how long each value lasted (500 at a time). The opened
+  value's box is ticked; unticking it goes back to All values. Tick up to 8
+  more values, also of different devices, to see their graphs stacked under
+  it over the same range (the browser remembers them; Clear removes them). It is asked
+  for again when the device reports, at most every 5 s. In My devices, a
+  value's name (underlined) opens its history, and **History** the device's.
 - **Automations:** the rules and triggers by file (foldable), with their
   state; the selected one's inputs with live values, what it does, its
   timers and state, and buttons to restart or end a running delay (ending
@@ -88,7 +100,7 @@ So far it has:
   true/false, a list for an enumeration, −/+ for a number with a step, or a
   field. Pause and resume, and the files' errors at the top.
 
-The other screens are in the TUI for now. The browser remembers the filter,
+The browser remembers the filter,
 the sort order and what is folded (per browser). What you change by hand is
 logged with the browser's address, e.g. `Automations screen · web
 192.168.86.37`; changes to devices and locations (from any frontend) as debug,
