@@ -122,9 +122,9 @@ Automations screen. `const NAME = …;` at the top of a file is a constant
 
 | Helper | Use |
 |---|---|
-| `device(dev, key, on, off)` | in `control`: `device("Hall/Lys", "relay/0", "on", "off")` |
+| `device(dev, key, on, off)` | in `control`: `device("Hall/Light", "relay/0", "on", "off")` |
 | `device(dev, key, on)` | in `control`: only sent when it turns on |
-| `device(dev, #{…}, #{…})` | several values, on and off: `device("Bad/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })` |
+| `device(dev, #{…}, #{…})` | several values, on and off: `device("Bathroom/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })` |
 | `device(dev, #{…})` | several values, only when on |
 | `command(dev, key, value)` | in `send*`: `command("Hall/Lamp", "state", "TOGGLE")`; `value` may be `\|i\| …` |
 | `command(dev, #{…})` | several values in one message; or `command(dev, \|i\| #{ … })` |
@@ -139,11 +139,11 @@ trigger, functions take `|i, old|`.
 Motion light, for a sensor that repeats "occupied" while someone is there:
 
 ```rust
-rule("Lys gang 2.etg", #{
-    inputs:    #{ motion: value("Gang 2.etg/Motion", "occupancy") },
+rule("Upstairs hall light", #{
+    inputs:    #{ motion: value("Upstairs hall/Motion", "occupancy") },
     when:      |i| i.motion == true,
     delay_off: minutes(10),
-    control:   [ device("Gang 2.etg/Lysbryter i taket", "relay/0", "on", "off") ],
+    control:   [ device("Upstairs hall/Ceiling switch", "relay/0", "on", "off") ],
 });
 ```
 
@@ -153,8 +153,8 @@ each new movement:
 ```rust
 variable("motion", #{ initial: false });
 
-trigger("Bevegelse", #{
-    inputs: #{ m: value("Hobbyrom/Motion", "occupancy") },
+trigger("Movement", #{
+    inputs: #{ m: value("Hobby room/Motion", "occupancy") },
     when:   |i, old| i.m && old.m != true,
     set:    #{ motion: true },
 });
@@ -166,67 +166,67 @@ trigger("Strobe", #{
     set:    #{ motion: false },
 });
 
-rule("Lys hobbyrom", #{
+rule("Hobby room light", #{
     inputs:    #{ motion: variable("motion") },
     when:      |i| i.motion,
     delay_off: minutes(10),
     reset:     |i| i.motion,
-    control:   [ device("Hobbyrom/Lys", "state", "ON", "OFF") ],
+    control:   [ device("Hobby room/Light", "state", "ON", "OFF") ],
 });
 ```
 
 Dimmer with a level by time of day, and a transition:
 
 ```rust
-rule("Bad lys", #{
-    inputs:    #{ m: value("Bad 1.etg/Motion", "occupancy"), t: clock() },
+rule("Bathroom light", #{
+    inputs:    #{ m: value("Bathroom/Motion", "occupancy"), t: clock() },
     when:      |i| i.m,
     delay_off: minutes(5),
-    send_when_on:  [ command("Bad 1.etg/Dimmer", |i| #{ "light/0": "on",
+    send_when_on:  [ command("Bathroom/Dimmer", |i| #{ "light/0": "on",
                          brightness: if i.t.hour >= 22 || i.t.hour < 6 { 10 } else { 80 },
                          transition: 2000 }) ],
-    send_when_off: [ command("Bad 1.etg/Dimmer", "light/0", "off") ],
+    send_when_off: [ command("Bathroom/Dimmer", "light/0", "off") ],
 });
 ```
 
 Button:
 
 ```rust
-trigger("Knapp", #{
-    inputs: #{ b: value("Stue/Knapp", "action") },
+trigger("Button", #{
+    inputs: #{ b: value("Living room/Button", "action") },
     when:   |i, old| i.b == "single",
-    send:   [ command("Stue/Lampe", "state", "TOGGLE") ],
+    send:   [ command("Living room/Lamp", "state", "TOGGLE") ],
 });
 ```
 
 Time of day, and sending the state again after a restart or edit:
 
 ```rust
-rule("Lys ute", #{
+rule("Outside light", #{
     inputs:  #{ t: clock() },
     when:    |i| i.t.minutes >= i.t.sunset - 30 && i.t.hour < 23,
     resend:  true,
-    control: [ device("Ute/Lys", "relay/0", "on", "off") ],
+    control: [ device("Outside/Light", "relay/0", "on", "off") ],
 });
 ```
 
 Notification when smarthomed starts:
 
 ```rust
-trigger("Oppstart", #{
+trigger("Startup", #{
     inputs: #{ s: app_state() },
     when:   |i| i.s == "start",
-    notify: "smarthomed startet",
+    notify: "smarthomed started",
 });
 ```
 
 A temperature jump (`old` has the value before):
 
 ```rust
-trigger("Fryser", #{
-    inputs: #{ t: value("Kjøkken/Fryser", "temperature") },
+trigger("Freezer", #{
+    inputs: #{ t: value("Kitchen/Freezer", "temperature") },
     when:   |i, old| old.t != () && i.t - old.t > 2,
-    notify: |i, old| `Fryseren steg til ${i.t} °C`,
+    notify: |i, old| `The freezer rose to ${i.t} °C`,
     level:  "warn",
 });
 ```

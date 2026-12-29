@@ -230,7 +230,7 @@ to Ceiling".
   [The notification log](#the-notification-log) for levels and the log file.
 
   An automation's notification names the device behind it in the source
-  column, as "Location/Name", e.g. `Automation · Yttergang/Motion`: for a
+  column, as "Location/Name", e.g. `Automation · Porch/Motion`: for a
   trigger the device whose message fired it, for a rule the device whose
   change made its condition true. It is followed through variables and
   `rule_state`, so a rule turned on by a variable a trigger set names the
@@ -694,11 +694,11 @@ says so until you move it into the folder.)
 Rule and trigger names belong to their file, like variables: they only have
 to be unique within it, so several files can each have a `Light`, `Day` or
 `Movement`. In the log and in notifications a rule or trigger is named with its
-file (without `.rhai`), e.g. `yttergang_lys/Light turned on`; on the
+file (without `.rhai`), e.g. `porch/Light turned on`; on the
 Automations screen it's listed by name under its file. `rule_state("Light")`
 and `restart: ["Light"]` mean the rule of that name in the same file; failing
 that, the one rule of that name in another file; if several other files have
-one, write which: `rule_state("bad_1etg/Light")`.
+one, write which: `rule_state("bathroom/Light")`.
 
 A file with a mistake is reported on the Automations screen
 (with a ✖ at its name) and keeps its last good version running; the other files
@@ -796,7 +796,7 @@ rule("Door opened while away", #{
     off (without asking).
 
   Both are logged at `info`, naming the frontend, e.g.
-  `Automations screen · TUI pts/5 | bad_1etg/Light: delay ended by hand`.
+  `Automations screen · TUI pts/5 | bathroom/Light: delay ended by hand`.
   - `z` on an automation's notification (main menu) snoozes it: it goes away
     and comes back in an hour if the rule is still on, without repeats in
     between.
@@ -835,7 +835,7 @@ rule("Opened while away", #{
 - On the Automations screen the variables have a column of their own,
   between the rules and the diagram. It shows the variables in scope of what
   is selected in the rule box: the global ones and the selected file's own
-  (a rule or trigger counts as its file), e.g. " Variables · yttergang.rhai
+  (a rule or trigger counts as its file), e.g. " Variables · porch.rhai
   (3) ". Those the selected rule or trigger reads or sets are marked `◂`.
   `Tab` moves there; `Enter` switches a true/false variable, or lets you type
   a new number or text (`Enter` sets it, `Esc` cancels). The right side then
@@ -947,7 +947,7 @@ battery profiles.
 
 ```rust
 rule("Night light", #{
-    inputs: #{ m: value("Bad 1.etg/Motion", "occupancy"), t: clock() },
+    inputs: #{ m: value("Bathroom/Motion", "occupancy"), t: clock() },
     when:   |i| i.m && (i.t.hour >= 22 || i.t.hour < 6),
 });
 
@@ -985,18 +985,18 @@ trigger("Morning", #{
 | `"stopping"` | smarthomed is stopping: a last pass; its commands get a second to go out |
 
 ```rust
-trigger("Oppstart", #{
+trigger("Startup", #{
     inputs: #{ s: app_state() },
     when:   |i| i.s == "start",
-    notify: "smarthomed startet",
+    notify: "smarthomed started",
 });
 
-rule("Lys kjeller gang", #{
-    inputs: #{ s: app_state(), m: value("Kjeller gang/Motion", "occupancy") },
+rule("Basement hall light", #{
+    inputs: #{ s: app_state(), m: value("Basement hall/Motion", "occupancy") },
     // On at a start or reload; then off after the delay if nobody is there.
     when:   |i| i.s == "start" || i.s == "reload" || i.m,
     delay_off: minutes(10),
-    control: [ device("Kjeller gang/Lys", "relay/0", "on", "off") ],
+    control: [ device("Basement hall/Light", "relay/0", "on", "off") ],
 });
 ```
 
@@ -1031,7 +1031,7 @@ trigger("Fan button", #{
 - **`control`** lists `device(device, key, on, off)`: the value the rule sets
   when it turns on and when it turns off. Leave `off` out to send only on.
   To set several values together, give maps instead:
-  `device("Bad/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })`.
+  `device("Bathroom/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })`.
   The mapper then makes one message of them, so the light goes straight to
   its brightness, with its transition.
 - **`send_when_on`, `send_when_off`** (rules) and **`send`** (triggers) list
@@ -1040,7 +1040,7 @@ trigger("Fan button", #{
 - **`command(device, key, value)`** sets a device's value;
   **`command(device, values)`** sets several together, from a map or a
   function giving one:
-  `command("Yttergang/Dimmer", |i| #{ "light:0.output": true, "light:0.brightness": i.b, transition: i.t })`.
+  `command("Porch/Dimmer", |i| #{ "light:0.output": true, "light:0.brightness": i.b, transition: i.t })`.
   The device's
   [mapper](#mappers) makes the MQTT message: for Zigbee2MQTT `{"key": value}`
   to `zigbee2mqtt/<name>/set`, for a Shelly 1 `on` to
@@ -1129,8 +1129,8 @@ mapper("Shelly Gen1 relay", #{
 - The daemon writes the starter files only when the folder doesn't exist. To
   get newer ones, move yours away (or delete them) and restart the daemon, or
   copy them from `src/mappers/` in the source. So a rule can say
-  `device("Ute/Lys", "relay/0", "on", "off")` for a Shelly 1, and
-  `device("Yttergang/Dimmer", "light:0.output", true, false)` for a Shelly
+  `device("Outside/Light", "relay/0", "on", "off")` for a Shelly 1, and
+  `device("Porch/Dimmer", "light:0.output", true, false)` for a Shelly
   Dimmer Gen3, and the Automations diagram compares what the rule wants with
   what the device reports, as for Zigbee2MQTT.
 

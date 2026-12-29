@@ -815,7 +815,7 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
             })
         },
     );
-    // Several values together: device("Bad/Dimmer", #{ "light/0": "on",
+    // Several values together: device("Bathroom/Dimmer", #{ "light/0": "on",
     // brightness: 80, transition: 5000 }, #{ "light/0": "off" }).
     engine.register_fn(
         "device",
