@@ -174,6 +174,9 @@ the right, and below them the devices of its location. How to make rooms:
 A selector of an enumeration lists all its values, the current one marked. A
 display shows its value, or `—` until it has one, or its error in red.
 
+Sections are headings; a row's widgets share one line. A value is yellow or
+red when its `warn` or `alert` says so. `size` is only used on the web page.
+
 ## Automations
 
 The rules and triggers of the automation files, grouped by file. A dot shows

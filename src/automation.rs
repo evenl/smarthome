@@ -547,13 +547,84 @@ pub struct RoomInfo {
     /// A location of My devices whose devices are listed with the room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// All its widgets, in the order they are written (the order of
+    /// [`RoomState::widgets`])...
     pub widgets: Vec<Widget>,
+    /// ...and how they are laid out: sections of rows of widgets (by
+    /// index into `widgets`).
+    #[serde(default)]
+    pub sections: Vec<Section>,
+}
+
+/// A part of a room, under its title if it has one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub rows: Vec<Row>,
+}
+
+/// Widgets (indices into [`RoomInfo::widgets`]) side by side (`fixed`,
+/// from `row([...])`), or flowing onto as many lines as they need.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Row {
+    pub widgets: Vec<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Widget {
     pub label: String,
     pub kind: WidgetKind,
+    #[serde(default, skip_serializing_if = "WidgetOptions::is_default")]
+    pub options: WidgetOptions,
+}
+
+/// How big a widget is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetSize {
+    Small,
+    Normal,
+    /// A big value.
+    Large,
+    /// The whole width of the room.
+    Wide,
+}
+
+/// A widget's options, from the map after its arguments.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WidgetOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<WidgetSize>,
+    /// How many decimals a number shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u32>,
+    /// The unit shown after a number (instead of the device model's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// What true and false are shown as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<(String, String)>,
+    /// Whether `warn` and `alert` functions colour the value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warn: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alert: bool,
+}
+
+impl WidgetOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A widget's value is worth a look (`warn`) or needs attention (`alert`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Alarm {
+    Warn,
+    Alert,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -584,6 +655,9 @@ pub struct WidgetState {
     /// As shown: the value with its unit, or a display's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What its `warn` and `alert` functions say about the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm: Option<Alarm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -600,15 +674,179 @@ pub struct RoomState {
 struct WidgetDecl {
     label: String,
     kind: WidgetKind,
-    /// A display's function.
-    script: Option<FnPtr>,
+    options: WidgetOptions,
+    scripts: WidgetScripts,
+}
+
+/// A widget's functions: a display's text, and its warn and alert.
+#[derive(Clone, Default)]
+struct WidgetScripts {
+    display: Option<FnPtr>,
+    warn: Option<FnPtr>,
+    alert: Option<FnPtr>,
+}
+
+/// `section(...)` or `row(...)` in a room's widgets.
+#[derive(Clone)]
+enum LayoutDecl {
+    Section(String, Vec<LayoutItem>),
+    Row(Vec<WidgetDecl>),
+}
+
+#[derive(Clone)]
+enum LayoutItem {
+    Widget(Box<WidgetDecl>),
+    Row(Vec<WidgetDecl>),
+}
+
+impl WidgetDecl {
+    fn new(label: &str, kind: WidgetKind) -> Self {
+        Self {
+            label: label.trim().to_string(),
+            kind,
+            options: WidgetOptions::default(),
+            scripts: WidgetScripts::default(),
+        }
+    }
+
+    /// With the options of the map after its arguments.
+    fn with(mut self, options: Map) -> Result<Self, String> {
+        let what = format!("{} \"{}\"", self.kind_name(), self.label);
+        let mut allowed: Vec<&str> = vec!["size"];
+        match &self.kind {
+            WidgetKind::Toggle { .. } => allowed.extend(["labels", "warn", "alert"]),
+            WidgetKind::Selector { .. } => allowed.extend(["decimals", "unit", "warn", "alert"]),
+            WidgetKind::Button { .. } => {}
+            WidgetKind::Display { script: true, .. } => allowed.extend(["warn", "alert"]),
+            WidgetKind::Display { .. } => {
+                allowed.extend(["decimals", "unit", "labels", "warn", "alert"])
+            }
+        }
+        let function = |field: &str, d: &Dynamic| {
+            d.clone().try_cast::<FnPtr>().ok_or_else(|| {
+                format!(
+                    "{what}: {field} should be a function, e.g. |v| v > 25, not {}",
+                    d.type_name()
+                )
+            })
+        };
+        for (field, value) in options {
+            if !allowed.contains(&field.as_str()) {
+                return Err(format!(
+                    "{what}: unknown option \"{field}\" (use {})",
+                    allowed.join(", ")
+                ));
+            }
+            match field.as_str() {
+                "size" => {
+                    let text = value.clone().into_string().unwrap_or_default();
+                    self.options.size = Some(match text.as_str() {
+                        "small" => WidgetSize::Small,
+                        "normal" => WidgetSize::Normal,
+                        "large" => WidgetSize::Large,
+                        "wide" => WidgetSize::Wide,
+                        _ => {
+                            return Err(format!(
+                                "{what}: size should be \"small\", \"normal\", \"large\" or \"wide\""
+                            ));
+                        }
+                    })
+                }
+                "decimals" => {
+                    let n = value
+                        .as_int()
+                        .ok()
+                        .filter(|n| (0..=6).contains(n))
+                        .ok_or_else(|| {
+                            format!("{what}: decimals should be a whole number from 0 to 6")
+                        })?;
+                    self.options.decimals = Some(n as u32);
+                }
+                "unit" => {
+                    self.options.unit = Some(
+                        value
+                            .clone()
+                            .into_string()
+                            .map_err(|_| format!("{what}: unit should be a text, e.g. \"°C\""))?
+                            .trim()
+                            .to_string(),
+                    )
+                }
+                "labels" => {
+                    let list = value.clone().try_cast::<Array>().unwrap_or_default();
+                    let texts: Vec<String> = list
+                        .iter()
+                        .filter_map(|d| d.clone().into_string().ok())
+                        .collect();
+                    match texts.as_slice() {
+                        [on, off] if list.len() == 2 => {
+                            self.options.labels =
+                                Some((on.trim().to_string(), off.trim().to_string()))
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{what}: labels should be two texts, for true and false, e.g. [\"Open\", \"Closed\"]"
+                            ));
+                        }
+                    }
+                }
+                "warn" => {
+                    self.scripts.warn = Some(function(&field, &value)?);
+                    self.options.warn = true;
+                }
+                "alert" => {
+                    self.scripts.alert = Some(function(&field, &value)?);
+                    self.options.alert = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(self)
+    }
+
+    fn kind_name(&self) -> &'static str {
+        match self.kind {
+            WidgetKind::Toggle { .. } => "toggle",
+            WidgetKind::Selector { .. } => "selector",
+            WidgetKind::Button { .. } => "button",
+            WidgetKind::Display { .. } => "display",
+        }
+    }
+}
+
+/// The widgets of `section` and `row` lists.
+fn layout_items(what: &str, list: Array, rows: bool) -> Result<Vec<LayoutItem>, String> {
+    let mut items = Vec::new();
+    for d in list {
+        if let Some(w) = d.clone().try_cast::<WidgetDecl>() {
+            items.push(LayoutItem::Widget(Box::new(w)));
+        } else if let Some(layout) = d.clone().try_cast::<LayoutDecl>() {
+            match layout {
+                LayoutDecl::Row(widgets) if rows => items.push(LayoutItem::Row(widgets)),
+                LayoutDecl::Row(_) => return Err(format!("{what}: a row can't hold a row")),
+                LayoutDecl::Section(..) => {
+                    return Err(format!("{what}: a section can only be in a room's widgets"));
+                }
+            }
+        } else {
+            return Err(format!(
+                "{what}: a widget should be toggle(...), selector(...), button(...) or display(...), not {}",
+                d.type_name()
+            ));
+        }
+    }
+    if items.is_empty() {
+        return Err(format!("{what}: give it widgets"));
+    }
+    Ok(items)
 }
 
 /// A room as declared in a file: its variables, buttons and rules as
 /// written (names).
 struct Room {
     info: RoomInfo,
-    scripts: Vec<Option<FnPtr>>,
+    /// The functions of each widget (as `info.widgets`).
+    scripts: Vec<WidgetScripts>,
 }
 
 /// Whether two values are of the same type (number, true/false, text).
@@ -884,6 +1122,8 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
         InputSource::Variable(name.trim().to_string())
     });
     engine.register_type_with_name::<WidgetDecl>("Widget");
+    engine.register_type_with_name::<LayoutDecl>("Layout");
+    type Out<T> = Result<T, Box<rhai::EvalAltResult>>;
     let variable_of = |what: &str, label: &str, input: InputSource| match input {
         InputSource::Variable(name) => Ok(name),
         other => Err(format!(
@@ -891,80 +1131,128 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
             other.label()
         )),
     };
+    let toggle = move |label: &str, input: InputSource| -> Result<WidgetDecl, String> {
+        Ok(WidgetDecl::new(
+            label,
+            WidgetKind::Toggle {
+                variable: variable_of("toggle", label, input)?,
+            },
+        ))
+    };
+    let selector = move |label: &str, input: InputSource| -> Result<WidgetDecl, String> {
+        Ok(WidgetDecl::new(
+            label,
+            WidgetKind::Selector {
+                variable: variable_of("selector", label, input)?,
+            },
+        ))
+    };
+    let button = |label: &str, name: &str| {
+        WidgetDecl::new(
+            label,
+            WidgetKind::Button {
+                button: name.trim().to_string(),
+            },
+        )
+    };
+    let display = |label: &str, input: InputSource| {
+        WidgetDecl::new(
+            label,
+            WidgetKind::Display {
+                inputs: vec![RuleInput {
+                    name: "value".into(),
+                    source: input,
+                }],
+                script: false,
+            },
+        )
+    };
+    let display_fn = |label: &str, inputs: Map, f: FnPtr| -> Result<WidgetDecl, String> {
+        let label = label.trim().to_string();
+        let mut list = Vec::new();
+        for (name, source) in inputs {
+            let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
+                format!(
+                    "display(\"{label}\", ...): input \"{name}\" should be value(device, key), \
+                     rule_state(name), variable(name), clock(), app_state() or button(name), not {}",
+                    source.type_name()
+                )
+            })?;
+            list.push(RuleInput {
+                name: name.to_string(),
+                source,
+            });
+        }
+        if list.is_empty() {
+            return Err(format!("display(\"{label}\", ...): give it inputs"));
+        }
+        let mut w = WidgetDecl::new(
+            &label,
+            WidgetKind::Display {
+                inputs: list,
+                script: true,
+            },
+        );
+        w.scripts.display = Some(f);
+        Ok(w)
+    };
     engine.register_fn(
         "toggle",
-        move |label: &str, input: InputSource| -> Result<WidgetDecl, Box<rhai::EvalAltResult>> {
-            Ok(WidgetDecl {
-                label: label.trim().to_string(),
-                kind: WidgetKind::Toggle {
-                    variable: variable_of("toggle", label, input)?,
-                },
-                script: None,
-            })
-        },
+        move |l: &str, i: InputSource| -> Out<WidgetDecl> { Ok(toggle(l, i)?) },
+    );
+    engine.register_fn(
+        "toggle",
+        move |l: &str, i: InputSource, o: Map| -> Out<WidgetDecl> { Ok(toggle(l, i)?.with(o)?) },
     );
     engine.register_fn(
         "selector",
-        move |label: &str, input: InputSource| -> Result<WidgetDecl, Box<rhai::EvalAltResult>> {
-            Ok(WidgetDecl {
-                label: label.trim().to_string(),
-                kind: WidgetKind::Selector {
-                    variable: variable_of("selector", label, input)?,
-                },
-                script: None,
-            })
-        },
+        move |l: &str, i: InputSource| -> Out<WidgetDecl> { Ok(selector(l, i)?) },
     );
-    engine.register_fn("button", |label: &str, name: &str| WidgetDecl {
-        label: label.trim().to_string(),
-        kind: WidgetKind::Button {
-            button: name.trim().to_string(),
-        },
-        script: None,
-    });
+    engine.register_fn(
+        "selector",
+        move |l: &str, i: InputSource, o: Map| -> Out<WidgetDecl> { Ok(selector(l, i)?.with(o)?) },
+    );
+    engine.register_fn("button", move |l: &str, n: &str| button(l, n));
+    engine.register_fn(
+        "button",
+        move |l: &str, n: &str, o: Map| -> Out<WidgetDecl> { Ok(button(l, n).with(o)?) },
+    );
     engine.register_fn("button", |name: &str| {
         InputSource::Button(name.trim().to_string())
     });
-    engine.register_fn("display", |label: &str, input: InputSource| WidgetDecl {
-        label: label.trim().to_string(),
-        kind: WidgetKind::Display {
-            inputs: vec![RuleInput {
-                name: "value".into(),
-                source: input,
-            }],
-            script: false,
-        },
-        script: None,
-    });
+    engine.register_fn("display", move |l: &str, i: InputSource| display(l, i));
     engine.register_fn(
         "display",
-        |label: &str, inputs: Map, f: FnPtr| -> Result<WidgetDecl, Box<rhai::EvalAltResult>> {
-            let label = label.trim().to_string();
-            let mut list = Vec::new();
-            for (name, source) in inputs {
-                let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
-                    format!(
-                        "display(\"{label}\", ...): input \"{name}\" should be value(device, key), \
-                         rule_state(name), variable(name), clock(), app_state() or button(name), not {}",
-                        source.type_name()
-                    )
-                })?;
-                list.push(RuleInput {
-                    name: name.to_string(),
-                    source,
-                });
-            }
-            if list.is_empty() {
-                return Err(format!("display(\"{label}\", ...): give it inputs").into());
-            }
-            Ok(WidgetDecl {
-                label,
-                kind: WidgetKind::Display {
-                    inputs: list,
-                    script: true,
-                },
-                script: Some(f),
-            })
+        move |l: &str, i: InputSource, o: Map| -> Out<WidgetDecl> { Ok(display(l, i).with(o)?) },
+    );
+    engine.register_fn(
+        "display",
+        move |l: &str, i: Map, f: FnPtr| -> Out<WidgetDecl> { Ok(display_fn(l, i, f)?) },
+    );
+    engine.register_fn(
+        "display",
+        move |l: &str, i: Map, f: FnPtr, o: Map| -> Out<WidgetDecl> {
+            Ok(display_fn(l, i, f)?.with(o)?)
+        },
+    );
+    engine.register_fn("row", |widgets: Array| -> Out<LayoutDecl> {
+        let items = layout_items("row(...)", widgets, false)?;
+        Ok(LayoutDecl::Row(
+            items
+                .into_iter()
+                .filter_map(|i| match i {
+                    LayoutItem::Widget(w) => Some(*w),
+                    LayoutItem::Row(_) => None,
+                })
+                .collect(),
+        ))
+    });
+    engine.register_fn(
+        "section",
+        |title: &str, widgets: Array| -> Out<LayoutDecl> {
+            let title = title.trim().to_string();
+            let items = layout_items(&format!("section(\"{title}\", ...)"), widgets, true)?;
+            Ok(LayoutDecl::Section(title, items))
         },
     );
     engine.register_type_with_name::<ControlInfo>("Control");
@@ -1316,7 +1604,8 @@ impl FileRules {
                 .map_err(|_| format!("{what}: {field} should be a text, not {}", d.type_name()))
         };
         let (mut description, mut location) = (None, None);
-        let mut widgets = Vec::new();
+        let mut widgets: Vec<WidgetDecl> = Vec::new();
+        let mut sections: Vec<Section> = Vec::new();
         for (field, value) in fields {
             match field.as_str() {
                 "description" => description = text(&field, &value)?,
@@ -1328,23 +1617,63 @@ impl FileRules {
                             value.type_name()
                         )
                     })?;
-                    for w in list {
-                        let w = w.clone().try_cast::<WidgetDecl>().ok_or_else(|| {
-                            format!(
-                                "{what}: a widget should be toggle(...), selector(...), button(...) \
-                                 or display(...), not {}",
-                                w.type_name()
-                            )
-                        })?;
-                        if w.label.is_empty() {
-                            return Err(format!("{what}: a widget has no label"));
+                    // Widgets outside a section go in one without a title.
+                    let mut loose: Vec<LayoutItem> = Vec::new();
+                    let mut parts: Vec<(Option<String>, Vec<LayoutItem>)> = Vec::new();
+                    for d in list {
+                        match d.clone().try_cast::<LayoutDecl>() {
+                            Some(LayoutDecl::Section(title, items)) => {
+                                if !loose.is_empty() {
+                                    parts.push((None, std::mem::take(&mut loose)));
+                                }
+                                parts.push((Some(title).filter(|t| !t.is_empty()), items));
+                            }
+                            Some(LayoutDecl::Row(row)) => loose.push(LayoutItem::Row(row)),
+                            None => loose.extend(layout_items(&what, vec![d], true)?),
                         }
-                        if let WidgetKind::Button { button } = &w.kind
-                            && button.is_empty()
-                        {
-                            return Err(format!("{what}: button \"{}\" has no name", w.label));
+                    }
+                    if !loose.is_empty() {
+                        parts.push((None, loose));
+                    }
+                    for (title, items) in parts {
+                        let mut rows: Vec<Row> = Vec::new();
+                        let mut add = |w: WidgetDecl| -> Result<usize, String> {
+                            if w.label.is_empty() {
+                                return Err(format!("{what}: a widget has no label"));
+                            }
+                            if let WidgetKind::Button { button } = &w.kind
+                                && button.is_empty()
+                            {
+                                return Err(format!("{what}: button \"{}\" has no name", w.label));
+                            }
+                            widgets.push(w);
+                            Ok(widgets.len() - 1)
+                        };
+                        for item in items {
+                            match item {
+                                LayoutItem::Widget(w) => {
+                                    let n = add(*w)?;
+                                    match rows.last_mut() {
+                                        Some(row) if !row.fixed => row.widgets.push(n),
+                                        _ => rows.push(Row {
+                                            widgets: vec![n],
+                                            fixed: false,
+                                        }),
+                                    }
+                                }
+                                LayoutItem::Row(list) => {
+                                    let mut row = Row {
+                                        widgets: Vec::new(),
+                                        fixed: true,
+                                    };
+                                    for w in list {
+                                        row.widgets.push(add(w)?);
+                                    }
+                                    rows.push(row);
+                                }
+                            }
                         }
-                        widgets.push(w);
+                        sections.push(Section { title, rows });
                     }
                 }
                 _ => {
@@ -1368,10 +1697,12 @@ impl FileRules {
                     .map(|w| Widget {
                         label: w.label.clone(),
                         kind: w.kind.clone(),
+                        options: w.options.clone(),
                     })
                     .collect(),
+                sections,
             },
-            scripts: widgets.into_iter().map(|w| w.script).collect(),
+            scripts: widgets.into_iter().map(|w| w.scripts).collect(),
         })
     }
 
@@ -2508,6 +2839,13 @@ impl RuleSet {
                         WidgetKind::Selector { variable } => match resolve(variable) {
                             Some(v)
                                 if v.enumeration.is_some()
+                                    && (w.options.decimals.is_some()
+                                        || w.options.unit.is_some()) =>
+                            {
+                                problem("decimals and unit are for a selector of a number".into())
+                            }
+                            Some(v)
+                                if v.enumeration.is_some()
                                     || (matches!(v.initial, Value::Number(_))
                                         && v.step.is_some()) =>
                             {
@@ -2682,7 +3020,7 @@ impl RuleSet {
     ) -> Result<String, String> {
         let (f, r) = self.rooms[room];
         let file = &self.files[f];
-        let Some(script) = &file.rooms[r].scripts[widget] else {
+        let Some(script) = &file.rooms[r].scripts[widget].display else {
             return Err("it has no function".into());
         };
         let WidgetKind::Display { inputs, .. } = &self.room_infos[room].widgets[widget].kind else {
@@ -2702,6 +3040,34 @@ impl RuleSet {
             .call::<Dynamic>(&file.engine, &file.ast, (map,))
             .map(|d| d.to_string())
             .map_err(|e| e.to_string())
+    }
+
+    /// What the `alert` and `warn` functions of a widget say about its
+    /// value (`alert` first).
+    pub fn widget_alarm(
+        &self,
+        room: usize,
+        widget: usize,
+        value: &Value,
+    ) -> Result<Option<Alarm>, String> {
+        let (f, r) = self.rooms[room];
+        let file = &self.files[f];
+        let scripts = &file.rooms[r].scripts[widget];
+        for (name, script, alarm) in [
+            ("alert", &scripts.alert, Alarm::Alert),
+            ("warn", &scripts.warn, Alarm::Warn),
+        ] {
+            let Some(script) = script else { continue };
+            let d = script
+                .call::<Dynamic>(&file.engine, &file.ast, (to_dynamic(value),))
+                .map_err(|e| format!("{name}: {e}"))?;
+            if d.as_bool()
+                .map_err(|_| format!("{name} gave {} instead of true or false", d.type_name()))?
+            {
+                return Ok(Some(alarm));
+            }
+        }
+        Ok(None)
     }
 
     /// No rules, triggers or rooms.
@@ -3647,5 +4013,112 @@ mod tests {
             set.trigger_infos()[0].inputs[0].source,
             InputSource::Button("a.rhai::go".into())
         );
+    }
+
+    #[test]
+    fn rooms_are_laid_out_in_sections_and_rows() {
+        let set = RuleSet::compile(
+            r#"
+            variable("a", #{ initial: false });
+            variable("n", #{ initial: 1, step: 1 });
+            enumeration("Mode", ["home", "away"]);
+            variable("mode", #{ type: "Mode", initial: "home" });
+            room("Hall", #{
+                widgets: [
+                    toggle("A", variable("a"), #{ labels: ["Open", "Closed"], alert: |v| v }),
+                    button("Go", "go", #{ size: "wide" }),
+                    section("Climate", [
+                        row([ display("T", value("Hall/S", "t"), #{ decimals: 1, unit: "°C", size: "large" }),
+                              display("H", value("Hall/S", "h")) ]),
+                        selector("N", variable("n"), #{ unit: "x" }),
+                        selector("M", variable("mode")),
+                    ]),
+                    display("Text", #{ n: variable("n") }, |i| `${i.n}`, #{ warn: |v| v == "2.0" }),
+                ],
+            });
+            "#,
+        )
+        .unwrap();
+        let room = &set.rooms()[0];
+        let labels: Vec<&str> = room.widgets.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["A", "Go", "T", "H", "N", "M", "Text"]);
+        type Layout<'a> = Vec<(Option<&'a str>, Vec<(Vec<usize>, bool)>)>;
+        let layout: Layout = room
+            .sections
+            .iter()
+            .map(|s| {
+                (
+                    s.title.as_deref(),
+                    s.rows
+                        .iter()
+                        .map(|r| (r.widgets.clone(), r.fixed))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            layout,
+            [
+                (None, vec![(vec![0, 1], false)]),
+                (
+                    Some("Climate"),
+                    vec![(vec![2, 3], true), (vec![4, 5], false)]
+                ),
+                (None, vec![(vec![6], false)]),
+            ]
+        );
+        let o = &room.widgets[2].options;
+        assert_eq!(
+            (o.decimals, o.unit.as_deref(), o.size),
+            (Some(1), Some("°C"), Some(WidgetSize::Large))
+        );
+        assert_eq!(
+            room.widgets[0].options.labels,
+            Some(("Open".into(), "Closed".into()))
+        );
+        assert_eq!(
+            set.widget_alarm(0, 0, &Value::Bool(true)).unwrap(),
+            Some(Alarm::Alert)
+        );
+        assert_eq!(set.widget_alarm(0, 0, &Value::Bool(false)).unwrap(), None);
+        assert_eq!(
+            set.widget_alarm(0, 6, &Value::Text("2.0".into())).unwrap(),
+            Some(Alarm::Warn)
+        );
+
+        let err = |widgets: &str| {
+            RuleSet::compile(&format!(
+                r#"variable("a", #{{ initial: false }}); enumeration("E", ["x"]);
+                   variable("e", #{{ type: "E", initial: "x" }});
+                   room("Hall", #{{ widgets: [ {widgets} ] }});"#
+            ))
+            .unwrap_err()
+        };
+        assert!(
+            err(r#"button("B", "b", #{ decimals: 1 })"#)
+                .contains("unknown option \"decimals\" (use size)")
+        );
+        assert!(err(r#"toggle("A", variable("a"), #{ size: "huge" })"#).contains("size should be"));
+        assert!(
+            err(r#"toggle("A", variable("a"), #{ labels: ["x"] })"#)
+                .contains("labels should be two texts")
+        );
+        assert!(
+            err(r#"toggle("A", variable("a"), #{ alert: true })"#)
+                .contains("alert should be a function")
+        );
+        assert!(
+            err(r#"selector("E", variable("e"), #{ unit: "%" })"#)
+                .contains("decimals and unit are for a selector of a number")
+        );
+        assert!(
+            err(r#"section("S", [ section("T", [ toggle("A", variable("a")) ]) ])"#)
+                .contains("a section can only be")
+        );
+        assert!(
+            err(r#"row([ row([ toggle("A", variable("a")) ]) ])"#)
+                .contains("a row can't hold a row")
+        );
+        assert!(err(r#"section("S", [])"#).contains("give it widgets"));
     }
 }

@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, Target};
-use crate::automation::{RoomInfo, WidgetKind, WidgetState};
+use crate::automation::{Alarm, RoomInfo, Widget, WidgetKind, WidgetState};
 use crate::node::Value;
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
@@ -58,38 +58,81 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
     f.render_widget(block, area);
 
     let state = app.room_state(&room.name);
-    let width = room
-        .widgets
-        .iter()
-        .filter(|w| !matches!(w.kind, WidgetKind::Button { .. }))
-        .map(|w| w.label.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(30);
     let mut lines: Vec<Line> = Vec::new();
+    // Where each widget was drawn: (line, x from, width), for the mouse.
+    let mut places: Vec<(usize, usize, u16, u16)> = Vec::new();
     if let Some(d) = &room.description {
         lines.push(Line::from(d.clone()).dim());
         lines.push(Line::default());
     }
-    let top = lines.len() as u16;
-    for (i, widget) in room.widgets.iter().enumerate() {
-        let shown = state.and_then(|s| s.widgets.get(i));
-        let selected = app.widgets_focused && i == app.widget_index;
-        let mut spans = vec![Span::raw(if selected { "▸ " } else { "  " })];
-        if !matches!(widget.kind, WidgetKind::Button { .. }) {
-            spans.push(Span::raw(format!("{:<width$}  ", widget.label)));
+    for (n, section) in room.sections.iter().enumerate() {
+        // A blank line between sections.
+        if n > 0 && !lines.last().is_some_and(|l| l.width() == 0) {
+            lines.push(Line::default());
         }
-        spans.extend(widget_spans(app, &widget.kind, &widget.label, shown));
-        let mut line = Line::from(spans);
-        if selected {
-            line = line.style(Style::new().add_modifier(Modifier::BOLD));
+        if let Some(title) = &section.title {
+            lines.push(Line::from(title.clone()).bold().fg(Color::Cyan));
         }
-        lines.push(line);
+        // Labels of the widgets on lines of their own line up.
+        let width = section
+            .rows
+            .iter()
+            .filter(|r| !r.fixed)
+            .flat_map(|r| &r.widgets)
+            .filter_map(|&i| room.widgets.get(i))
+            .filter(|w| !matches!(w.kind, WidgetKind::Button { .. }))
+            .map(|w| w.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(30);
+        for row in &section.rows {
+            let groups: Vec<Vec<usize>> = if row.fixed {
+                vec![row.widgets.clone()]
+            } else {
+                row.widgets.iter().map(|&i| vec![i]).collect()
+            };
+            for group in groups {
+                let selected_here = app.widgets_focused && group.contains(&app.widget_index);
+                let mut spans = vec![Span::raw(if selected_here { "▸ " } else { "  " })];
+                for (k, &i) in group.iter().enumerate() {
+                    let Some(widget) = room.widgets.get(i) else {
+                        continue;
+                    };
+                    if k > 0 {
+                        spans.push(Span::raw("    "));
+                    }
+                    let from: u16 = spans.iter().map(|s| s.width() as u16).sum();
+                    let shown = state.and_then(|s| s.widgets.get(i));
+                    let selected = app.widgets_focused && i == app.widget_index;
+                    if !matches!(widget.kind, WidgetKind::Button { .. }) {
+                        let label = if row.fixed {
+                            format!("{}  ", widget.label)
+                        } else {
+                            format!("{:<width$}  ", widget.label)
+                        };
+                        let mut span = Span::raw(label);
+                        if selected && row.fixed {
+                            span = span.add_modifier(Modifier::REVERSED);
+                        }
+                        spans.push(span);
+                    }
+                    spans.extend(widget_spans(app, widget, shown));
+                    let to: u16 = spans.iter().map(|s| s.width() as u16).sum();
+                    places.push((i, lines.len(), from, to - from));
+                }
+                let mut line = Line::from(spans);
+                if selected_here {
+                    line = line.style(Style::new().add_modifier(Modifier::BOLD));
+                }
+                lines.push(line);
+            }
+        }
     }
-    for i in 0..room.widgets.len() {
-        let y = inner.y + top + i as u16;
+    for (i, line, x, width) in places {
+        let y = inner.y + line as u16;
         if y < inner.bottom() {
-            app.hit(Rect::new(inner.x, y, inner.width, 1), Target::Widget(i));
+            let width = width.min(inner.width.saturating_sub(x));
+            app.hit(Rect::new(inner.x + x, y, width, 1), Target::Widget(i));
         }
     }
 
@@ -120,56 +163,63 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// How a widget shows its value.
-fn widget_spans(
-    app: &App,
-    kind: &WidgetKind,
-    label: &str,
-    shown: Option<&WidgetState>,
-) -> Vec<Span<'static>> {
+/// How a widget shows its value: in yellow or red when its `warn` or
+/// `alert` says so.
+fn widget_spans(app: &App, widget: &Widget, shown: Option<&WidgetState>) -> Vec<Span<'static>> {
     if let Some(e) = shown.and_then(|s| s.error.as_ref()) {
         return vec![Span::raw(e.clone()).red()];
     }
     let value = shown.and_then(|s| s.value.clone());
-    match kind {
-        WidgetKind::Toggle { .. } => match value {
-            Some(Value::Bool(true)) => vec![Span::raw("◉ on").green().bold()],
-            Some(Value::Bool(false)) => vec![Span::raw("○ off").dim()],
-            _ => vec![Span::raw("—").dim()],
+    let text = shown.and_then(|s| s.text.clone());
+    let colour = match shown.and_then(|s| s.alarm) {
+        Some(Alarm::Alert) => Some(Color::Red),
+        Some(Alarm::Warn) => Some(Color::Yellow),
+        None => None,
+    };
+    let paint = |span: Span<'static>| match colour {
+        Some(c) => span.fg(c),
+        None => span,
+    };
+    let none = || vec![Span::raw("—").dim()];
+    match &widget.kind {
+        WidgetKind::Toggle { .. } => match (value, text) {
+            (Some(Value::Bool(true)), Some(t)) => {
+                vec![paint(Span::raw(format!("◉ {t}")).green().bold())]
+            }
+            (Some(Value::Bool(false)), Some(t)) => vec![paint(Span::raw(format!("○ {t}")).dim())],
+            _ => none(),
         },
         WidgetKind::Selector { variable } => {
             let info = app.variable_info(variable);
             match (info.and_then(|i| i.enumeration.as_ref()), &value) {
                 // All the choices, the current one marked.
-                (Some(e), Some(Value::Text(current))) => {
-                    let mut spans = Vec::new();
-                    for v in &e.values {
+                (Some(e), Some(Value::Text(current))) => e
+                    .values
+                    .iter()
+                    .map(|v| {
                         if v == current {
-                            spans.push(Span::styled(
-                                format!(" {v} "),
-                                Style::new().fg(Color::Black).bg(Color::Cyan),
-                            ));
+                            let bg = colour.unwrap_or(Color::Cyan);
+                            Span::styled(format!(" {v} "), Style::new().fg(Color::Black).bg(bg))
                         } else {
-                            spans.push(Span::raw(format!(" {v} ")).dim());
+                            Span::raw(format!(" {v} ")).dim()
                         }
-                    }
-                    spans
-                }
-                (_, Some(v)) => vec![
+                    })
+                    .collect(),
+                (_, Some(_)) => vec![
                     Span::raw("◂ ").dim(),
-                    Span::raw(v.to_string()).bold(),
+                    paint(Span::raw(text.unwrap_or_default()).bold()),
                     Span::raw(" ▸").dim(),
                 ],
-                _ => vec![Span::raw("—").dim()],
+                _ => none(),
             }
         }
         WidgetKind::Button { .. } => vec![Span::styled(
-            format!("[ {label} ]"),
+            format!("[ {} ]", widget.label),
             Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )],
-        WidgetKind::Display { .. } => match shown.and_then(|s| s.text.clone()) {
-            Some(text) => vec![Span::raw(text).bold()],
-            None => vec![Span::raw("—").dim()],
+        WidgetKind::Display { .. } => match text {
+            Some(text) => vec![paint(Span::raw(text).bold())],
+            None => none(),
         },
     }
 }

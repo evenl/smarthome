@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::automation::{
-    self, AutomationFile, FileRules, InputSource, RoomState, RuleSet, RuleState, RuleStatus, Sent,
-    TriggerState, WidgetKind, WidgetState,
+    self, AutomationFile, FileRules, InputSource, RoomInfo, RoomState, RuleSet, RuleState,
+    RuleStatus, Sent, TriggerState, WidgetKind, WidgetOptions, WidgetState,
 };
 use crate::battery::{self, ProfileSet};
 use crate::catalog::Catalog;
@@ -1571,19 +1571,118 @@ impl Hub {
         })
     }
 
-    /// An input's value as a display shows it: a device value with its
-    /// unit, a rule as on or off.
-    fn input_text(&self, source: &InputSource, value: &Value) -> String {
-        match (source, value) {
-            (InputSource::Value { device, key }, v) => self
-                .resolve_device(device)
-                .ok()
-                .and_then(|id| self.nodes.get(&id))
-                .and_then(|n| n.recognition.model.as_ref())
-                .and_then(|model| model.value(key))
-                .map_or_else(|| v.to_string(), |spec| spec.display(v)),
-            (InputSource::Rule(_), Value::Bool(on)) => if *on { "on" } else { "off" }.into(),
-            (_, v) => v.to_string(),
+    /// The device model's spec of a device value input.
+    fn input_spec(&self, source: &InputSource) -> Option<crate::model::ValueSpec> {
+        let InputSource::Value { device, key } = source else {
+            return None;
+        };
+        let id = self.resolve_device(device).ok()?;
+        self.nodes
+            .get(&id)?
+            .recognition
+            .model
+            .as_ref()?
+            .value(key)
+            .cloned()
+    }
+
+    /// A widget's value as shown, with its options: true and false by
+    /// `labels` (a toggle's as on and off), numbers with `decimals` and a
+    /// unit (`unit`, else the device model's).
+    fn shown(&self, value: &Value, source: Option<&InputSource>, o: &WidgetOptions) -> String {
+        let spec = source.and_then(|s| self.input_spec(s));
+        // A device's raw value as its model reads it (e.g. "ON" as true).
+        let value = spec
+            .as_ref()
+            .and_then(|s| s.interpret(value).ok())
+            .unwrap_or_else(|| value.clone());
+        match &value {
+            Value::Bool(b) => match (&o.labels, source, &spec) {
+                (Some((on, off)), _, _) => if *b { on } else { off }.clone(),
+                (None, None | Some(InputSource::Rule(_)), _) => {
+                    if *b { "on" } else { "off" }.into()
+                }
+                (None, _, Some(spec)) => spec.display(&value),
+                _ => value.to_string(),
+            },
+            Value::Number(n) => {
+                let number = match o.decimals {
+                    // Halves round up (22.25 → 22.3), as people expect.
+                    Some(d) => {
+                        let f = 10f64.powi(d as i32);
+                        format!("{:.*}", d as usize, (n * f).round() / f)
+                    }
+                    None => value.to_string(),
+                };
+                match o.unit.clone().or_else(|| spec.and_then(|s| s.unit)) {
+                    Some(unit) if !unit.is_empty() => format!("{number} {unit}"),
+                    _ => number,
+                }
+            }
+            v => v.to_string(),
+        }
+    }
+
+    /// What widget `w` of room `r` shows now (without its alarm).
+    fn widget_state(&self, r: usize, w: usize, room: &RoomInfo, clock: &Value) -> WidgetState {
+        let widget = &room.widgets[w];
+        let options = &widget.options;
+        match &widget.kind {
+            WidgetKind::Toggle { variable } | WidgetKind::Selector { variable } => {
+                let value = self
+                    .variables
+                    .iter()
+                    .find(|(id, _)| *id == *variable)
+                    .map(|(_, v)| v.clone());
+                WidgetState {
+                    text: value.as_ref().map(|v| self.shown(v, None, options)),
+                    value,
+                    ..Default::default()
+                }
+            }
+            WidgetKind::Button { .. } => WidgetState::default(),
+            WidgetKind::Display { inputs, script } => {
+                let mut values = Vec::new();
+                for input in inputs {
+                    match self.input_value(&input.source, &room.file, clock) {
+                        Ok(v) => values.push(v),
+                        Err(e) => {
+                            return WidgetState {
+                                error: Some(e),
+                                ..Default::default()
+                            };
+                        }
+                    }
+                }
+                if !script {
+                    let value = values.into_iter().next().flatten();
+                    let source = &inputs[0].source;
+                    // A variable's true/false stays "true"/"false".
+                    let text = value.as_ref().map(|v| match (source, v, &options.labels) {
+                        (InputSource::Variable(_), Value::Bool(_), None) => v.to_string(),
+                        _ => self.shown(v, Some(source), options),
+                    });
+                    WidgetState {
+                        text,
+                        value,
+                        ..Default::default()
+                    }
+                } else if values.iter().all(Option::is_some) {
+                    let values: Vec<Value> = values.into_iter().flatten().collect();
+                    match self.rule_set.display_text(r, w, &values) {
+                        Ok(text) => WidgetState {
+                            text: Some(text),
+                            ..Default::default()
+                        },
+                        Err(e) => WidgetState {
+                            error: Some(e),
+                            ..Default::default()
+                        },
+                    }
+                } else {
+                    WidgetState::default()
+                }
+            }
         }
     }
 
@@ -1593,62 +1692,24 @@ impl Hub {
         let clock = self.clock_value();
         let mut states = Vec::new();
         for (r, room) in self.rule_set.rooms().iter().enumerate() {
-            let widgets = room
-                .widgets
-                .iter()
-                .enumerate()
-                .map(|(w, widget)| match &widget.kind {
-                    WidgetKind::Toggle { variable } | WidgetKind::Selector { variable } => {
-                        let value = self
-                            .variables
-                            .iter()
-                            .find(|(id, _)| id == variable)
-                            .map(|(_, v)| v.clone());
-                        WidgetState {
-                            text: value.as_ref().map(|v| v.to_string()),
-                            value,
-                            error: None,
+            let widgets = (0..room.widgets.len())
+                .map(|w| {
+                    let mut state = self.widget_state(r, w, room, &clock);
+                    let options = &room.widgets[w].options;
+                    if state.error.is_none() && (options.warn || options.alert) {
+                        // A display's text when it has no value of its own.
+                        let value = state
+                            .value
+                            .clone()
+                            .or_else(|| state.text.clone().map(Value::Text));
+                        if let Some(value) = value {
+                            match self.rule_set.widget_alarm(r, w, &value) {
+                                Ok(alarm) => state.alarm = alarm,
+                                Err(e) => state.error = Some(e),
+                            }
                         }
                     }
-                    WidgetKind::Button { .. } => WidgetState::default(),
-                    WidgetKind::Display { inputs, script } => {
-                        let mut values = Vec::new();
-                        for input in inputs {
-                            match self.input_value(&input.source, &room.file, &clock) {
-                                Ok(v) => values.push(v),
-                                Err(e) => {
-                                    return WidgetState {
-                                        error: Some(e),
-                                        ..Default::default()
-                                    };
-                                }
-                            }
-                        }
-                        if !script {
-                            let value = values.into_iter().next().flatten();
-                            WidgetState {
-                                text: value
-                                    .as_ref()
-                                    .map(|v| self.input_text(&inputs[0].source, v)),
-                                value,
-                                error: None,
-                            }
-                        } else if values.iter().all(Option::is_some) {
-                            let values: Vec<Value> = values.into_iter().flatten().collect();
-                            match self.rule_set.display_text(r, w, &values) {
-                                Ok(text) => WidgetState {
-                                    text: Some(text),
-                                    ..Default::default()
-                                },
-                                Err(e) => WidgetState {
-                                    error: Some(e),
-                                    ..Default::default()
-                                },
-                            }
-                        } else {
-                            WidgetState::default()
-                        }
-                    }
+                    state
                 })
                 .collect();
             states.push(RoomState {
@@ -6957,7 +7018,7 @@ pub(crate) mod tests {
         };
         assert_eq!(h.automations.rooms[0].name, "Hall");
         let shown = texts(&h);
-        assert_eq!(shown[..3], ["false", "home", ""]);
+        assert_eq!(shown[..3], ["off", "home", ""]);
         assert_eq!(shown[4..6], ["off", "home, pressed 0.0"]);
         assert!(shown[6].contains("Nothing"), "{shown:?}");
         assert!(shown[3].starts_with("10"), "{shown:?}");
@@ -6996,7 +7057,7 @@ pub(crate) mod tests {
             room: true,
         })
         .unwrap();
-        assert_eq!(texts(&h)[0], "true");
+        assert_eq!(texts(&h)[0], "on");
         assert!(
             h.notifications()
                 .iter()
@@ -7004,5 +7065,42 @@ pub(crate) mod tests {
         );
         let snapshot = h.snapshot();
         assert_eq!(snapshot.room_states, h.room_states());
+    }
+
+    #[test]
+    fn widget_options_shape_what_rooms_show() {
+        let mut h = lamp_hub();
+        h.use_rules(
+            RuleSet::compile(
+                r#"
+                variable("level", #{ initial: 25, step: 5 });
+                variable("door", #{ initial: true });
+                room("Hall", #{
+                    widgets: [
+                        display("Brightness", value("Hall/Lamp", "brightness"),
+                                #{ decimals: 1, unit: "steps", warn: |v| v > 5, alert: |v| v > 50 }),
+                        display("Lamp", value("Hall/Lamp", "state"), #{ labels: ["Lit", "Dark"] }),
+                        selector("Level", variable("level"), #{ unit: "%" }),
+                        toggle("Door", variable("door"), #{ labels: ["Closed", "Open"] }),
+                        display("Fails", value("Hall/Lamp", "brightness"), #{ warn: |v| v.nope() }),
+                    ],
+                });
+                "#,
+            )
+            .unwrap(),
+        );
+        let state = |h: &Hub, n: usize| h.room_states()[0].widgets[n].clone();
+        assert_eq!(state(&h, 0).text.as_deref(), Some("10.0 steps"));
+        assert_eq!(state(&h, 0).alarm, Some(automation::Alarm::Warn));
+        assert_eq!(state(&h, 1).text.as_deref(), Some("Dark"));
+        assert_eq!(state(&h, 2).text.as_deref(), Some("25 %"));
+        assert_eq!(state(&h, 3).text.as_deref(), Some("Closed"));
+        assert!(state(&h, 4).error.unwrap().starts_with("warn:"));
+        h.mqtt(
+            "zigbee2mqtt/hall_lamp",
+            br#"{"state":"ON","brightness":80}"#,
+        );
+        assert_eq!(state(&h, 0).alarm, Some(automation::Alarm::Alert));
+        assert_eq!(state(&h, 1).text.as_deref(), Some("Lit"));
     }
 }

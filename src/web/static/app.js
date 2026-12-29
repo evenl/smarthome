@@ -2735,7 +2735,7 @@ function widgetBody(widget, shown) {
       class: current ? "turn-on" : null,
       title: "Switch it",
       onclick: () => setRoomVariable(v, !current),
-    }, current ? "On" : "Off");
+    }, shown?.text ?? (current ? "on" : "off"));
   }
   if (v.enumeration) {
     return h("div.segmented", v.enumeration.values.map((value) => h("button", {
@@ -2751,17 +2751,31 @@ function widgetBody(widget, shown) {
       onclick: () => setRoomVariable(v, next),
     }, up ? "+" : "−");
   };
-  return h("div.stepper", step(false), h("span.shown", valueText(current)), step(true));
+  return h("div.stepper", step(false), h("span.shown", shown?.text ?? valueText(current)), step(true));
 }
 
 function renderRoom(room) {
   const states = state.roomStates.find((s) => s.name === room.name)?.widgets || [];
-  const tiles = room.widgets.map((w, i) => h("div.widget", { class: w.kind.Button ? "button" : null },
-    w.kind.Button ? null : h("span.label", w.label),
-    widgetBody(w, states[i])));
+  const tile = (i) => {
+    const w = room.widgets[i];
+    const shown = states[i];
+    const classes = [
+      w.kind.Button ? "button" : null,
+      `size-${w.options?.size || "normal"}`,
+      shown?.alarm === "Alert" ? "alert" : shown?.alarm === "Warn" ? "warning" : null,
+    ].filter(Boolean).join(" ");
+    return h("div.widget", { class: classes },
+      w.kind.Button ? null : h("span.label", w.label),
+      widgetBody(w, shown));
+  };
   const parts = [h("h2", room.name, h("span.spacer"), h("span.dim.small", room.file))];
   if (room.description) parts.push(h("p.description.dim", room.description));
-  if (tiles.length) parts.push(h("div.widgets", tiles));
+  for (const section of room.sections || []) {
+    if (section.title) parts.push(h("h3.section", section.title));
+    for (const row of section.rows) {
+      parts.push(h(row.fixed ? "div.widgets.fixed" : "div.widgets", row.widgets.map(tile)));
+    }
+  }
   if (room.location) {
     const place = state.locations.find((l) => l.name.toLowerCase() === room.location.toLowerCase());
     if (!place) {

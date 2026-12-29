@@ -438,6 +438,45 @@ rule("Movie light", #{
 **Room fields:** `widgets` (a list), `location` (the name of a location in My
 devices) and `description`. A room needs widgets or a location.
 
+### Layout and options
+
+```rust
+room("Bathroom", #{
+    widgets: [
+        section("Climate", [
+            row([
+                display("Temperature", value("Bathroom/Sensor", "temperature"),
+                        #{ decimals: 1, size: "large" }),
+                display("Humidity", value("Bathroom/Sensor", "humidity"),
+                        #{ decimals: 0, size: "large", warn: |v| v > 60, alert: |v| v > 80 }),
+            ]),
+        ]),
+        section("Light", [
+            selector("Brightness", variable("brightness"), #{ unit: "%" }),
+            toggle("Night mode", variable("night"), #{ labels: ["Night", "Day"] }),
+        ]),
+    ],
+});
+```
+
+| | |
+|---|---|
+| `section(title, [ … ])` | A heading with its widgets. Widgets outside a section come where they are written, without a heading. A section can't hold a section. |
+| `row([ … ])` | Its widgets side by side, sharing the width. Other widgets flow: on the web as many on a line as fit, in the TUI one per line. |
+
+Options are a map after a widget's arguments:
+
+| Option | Widgets | |
+|---|---|---|
+| `size` | all | `"small"`, `"normal"` (default), `"large"` (a big value) or `"wide"` (the whole width). Only the web page uses it. |
+| `decimals` | displays of one input, selectors of a number | How many decimals a number shows, 0 to 6. Halves round up. |
+| `unit` | displays of one input, selectors of a number | Shown after a number, instead of the device model's unit. |
+| `labels` | toggles, displays of one input | What true and false show as: `["Open", "Closed"]`, true first. A toggle shows on/off without it. |
+| `warn`, `alert` | all but buttons | A function of the value giving `true` to show it in yellow (`warn`) or red (`alert`). `alert` is asked first. A display with a function gets its text. |
+
+An option a widget doesn't take, or a wrong value, is refused when the file
+loads, naming the options it does take.
+
 - **Toggles and selectors** set variables, as setting them on the
   Automations screen does. So the rules that read the variable follow at
   once, and the value survives a restart.

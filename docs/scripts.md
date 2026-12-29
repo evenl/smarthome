@@ -148,6 +148,20 @@ room("Living room", #{
 | `display(label, input)` | shows an input's value: `value(…)`, `variable(…)`, `rule_state(…)`, `clock()`, … |
 | `display(label, #{ inputs }, \|i\| …)` | shows the text a function works out |
 
+Layout: `section(title, [ … ])` is a heading with its widgets; `row([ … ])`
+puts widgets side by side.
+
+Options, as a map after a widget's arguments, e.g.
+`display("Humidity", value(…), #{ decimals: 0, alert: |v| v > 80 })`:
+
+| Option | Takes | Widgets |
+|---|---|---|
+| `size` | `"small"`, `"normal"`, `"large"`, `"wide"` | all (web only) |
+| `decimals` | `0`…`6` | displays of one input, number selectors |
+| `unit` | `"°C"` | displays of one input, number selectors |
+| `labels` | `["Open", "Closed"]` (true first) | toggles, displays of one input |
+| `warn`, `alert` | `\|v\| v > 60` | all but buttons: yellow / red |
+
 Room names are shared by all files; a room needs widgets or a location.
 
 ### Helpers
