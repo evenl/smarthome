@@ -509,6 +509,41 @@ impl VariableInfo {
         (new != *n).then_some(Value::Number(new))
     }
 
+    /// How far a slider of it moves at a time: its `step`, else 1.
+    pub fn slider_step(&self) -> f64 {
+        self.step.filter(|s| *s > 0.0).unwrap_or(1.0)
+    }
+
+    /// The value at `fraction` (0 to 1) of a slider from `min` to `max`,
+    /// on a step.
+    pub fn slider_value(&self, fraction: f64) -> Option<Value> {
+        let (min, max) = (self.min?, self.max?);
+        let step = self.slider_step();
+        let steps = (fraction.clamp(0.0, 1.0) * (max - min) / step).round();
+        let n = (min + steps * step).clamp(min, max);
+        // Away from float noise, e.g. 0.30000000000000004.
+        Some(Value::Number((n * 1e9).round() / 1e9))
+    }
+
+    /// Where `value` is on a slider from `min` to `max` (0 to 1).
+    pub fn slider_fraction(&self, value: &Value) -> Option<f64> {
+        let (min, max, Value::Number(n)) = (self.min?, self.max?, value) else {
+            return None;
+        };
+        (max > min).then(|| ((n - min) / (max - min)).clamp(0.0, 1.0))
+    }
+
+    /// `current` moved by `by` steps of the slider (+ or −), kept from
+    /// `min` to `max`; `None` when it doesn't move.
+    pub fn slid(&self, current: &Value, by: f64) -> Option<Value> {
+        let (min, max, Value::Number(n)) = (self.min?, self.max?, current) else {
+            return None;
+        };
+        let new = (n + by * self.slider_step()).clamp(min, max);
+        let new = (new * 1e9).round() / 1e9;
+        (new != *n).then_some(Value::Number(new))
+    }
+
     /// Its type as shown, e.g. "a number" or "Mode (home, away)".
     pub fn type_text(&self) -> String {
         match &self.enumeration {
@@ -634,6 +669,8 @@ pub enum WidgetKind {
     /// Picks the value of a variable (by ID): one of an enumeration's, or
     /// a number in steps.
     Selector { variable: String },
+    /// Slides a number variable (by ID) between its `min` and `max`.
+    Slider { variable: String },
     /// Pressing it fires the `button(name)` inputs; `button` is its ID
     /// (`file.rhai::name`).
     Button { button: String },
@@ -715,7 +752,9 @@ impl WidgetDecl {
         let mut allowed: Vec<&str> = vec!["size"];
         match &self.kind {
             WidgetKind::Toggle { .. } => allowed.extend(["labels", "warn", "alert"]),
-            WidgetKind::Selector { .. } => allowed.extend(["decimals", "unit", "warn", "alert"]),
+            WidgetKind::Selector { .. } | WidgetKind::Slider { .. } => {
+                allowed.extend(["decimals", "unit", "warn", "alert"])
+            }
             WidgetKind::Button { .. } => {}
             WidgetKind::Display { script: true, .. } => allowed.extend(["warn", "alert"]),
             WidgetKind::Display { .. } => {
@@ -808,6 +847,7 @@ impl WidgetDecl {
         match self.kind {
             WidgetKind::Toggle { .. } => "toggle",
             WidgetKind::Selector { .. } => "selector",
+            WidgetKind::Slider { .. } => "slider",
             WidgetKind::Button { .. } => "button",
             WidgetKind::Display { .. } => "display",
         }
@@ -830,7 +870,7 @@ fn layout_items(what: &str, list: Array, rows: bool) -> Result<Vec<LayoutItem>, 
             }
         } else {
             return Err(format!(
-                "{what}: a widget should be toggle(...), selector(...), button(...) or display(...), not {}",
+                "{what}: a widget should be toggle(...), selector(...), slider(...), button(...) or display(...), not {}",
                 d.type_name()
             ));
         }
@@ -1147,6 +1187,14 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
             },
         ))
     };
+    let slider = move |label: &str, input: InputSource| -> Result<WidgetDecl, String> {
+        Ok(WidgetDecl::new(
+            label,
+            WidgetKind::Slider {
+                variable: variable_of("slider", label, input)?,
+            },
+        ))
+    };
     let button = |label: &str, name: &str| {
         WidgetDecl::new(
             label,
@@ -1211,6 +1259,14 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
     engine.register_fn(
         "selector",
         move |l: &str, i: InputSource, o: Map| -> Out<WidgetDecl> { Ok(selector(l, i)?.with(o)?) },
+    );
+    engine.register_fn(
+        "slider",
+        move |l: &str, i: InputSource| -> Out<WidgetDecl> { Ok(slider(l, i)?) },
+    );
+    engine.register_fn(
+        "slider",
+        move |l: &str, i: InputSource, o: Map| -> Out<WidgetDecl> { Ok(slider(l, i)?.with(o)?) },
     );
     engine.register_fn("button", move |l: &str, n: &str| button(l, n));
     engine.register_fn(
@@ -2836,6 +2892,21 @@ impl RuleSet {
                             )),
                             None => problem(missing(variable)),
                         },
+                        WidgetKind::Slider { variable } => match resolve(variable) {
+                            Some(v)
+                                if matches!(v.initial, Value::Number(_))
+                                    && v.min.is_some()
+                                    && v.max.is_some() =>
+                            {
+                                *variable = v.id.clone()
+                            }
+                            Some(v) => problem(format!(
+                                "a slider needs a variable of a number with min and max; {} holds {}",
+                                v.name,
+                                v.type_text()
+                            )),
+                            None => problem(missing(variable)),
+                        },
                         WidgetKind::Selector { variable } => match resolve(variable) {
                             Some(v)
                                 if v.enumeration.is_some()
@@ -4120,5 +4191,66 @@ mod tests {
                 .contains("a row can't hold a row")
         );
         assert!(err(r#"section("S", [])"#).contains("give it widgets"));
+    }
+
+    #[test]
+    fn sliders_need_a_number_with_min_and_max() {
+        let set = RuleSet::compile(
+            r#"
+            variable("level", #{ initial: 40, min: 0, max: 100, step: 5 });
+            variable("warm", #{ initial: 20.5, min: 15, max: 25 });
+            room("Hall", #{ widgets: [
+                slider("Level", variable("level"), #{ unit: "%", alert: |v| v > 90 }),
+                slider("Warm", variable("warm")),
+            ] });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            set.rooms()[0].widgets[0].kind,
+            WidgetKind::Slider {
+                variable: "test.rhai::level".into()
+            }
+        );
+        let level = &set.variables()[0];
+        assert_eq!(level.slider_value(0.5), Some(Value::Number(50.0)));
+        // On a step: 0.52 of 100 is 52, nearest step 50; 0.53 → 55.
+        assert_eq!(level.slider_value(0.52), Some(Value::Number(50.0)));
+        assert_eq!(level.slider_value(0.53), Some(Value::Number(55.0)));
+        assert_eq!(level.slider_value(2.0), Some(Value::Number(100.0)));
+        assert_eq!(level.slider_fraction(&Value::Number(40.0)), Some(0.4));
+        assert_eq!(
+            level.slid(&Value::Number(40.0), 2.0),
+            Some(Value::Number(50.0))
+        );
+        assert_eq!(level.slid(&Value::Number(100.0), 1.0), None);
+        // Without a step it moves by 1.
+        let warm = &set.variables()[1];
+        assert_eq!(
+            warm.slid(&Value::Number(20.5), -1.0),
+            Some(Value::Number(19.5))
+        );
+        assert_eq!(
+            warm.slid(&Value::Number(15.5), -1.0),
+            Some(Value::Number(15.0))
+        );
+
+        let err = |vars: &str| {
+            RuleSet::compile(&format!(
+                r#"{vars} room("Hall", #{{ widgets: [ slider("S", variable("s")) ] }});"#
+            ))
+            .unwrap_err()
+        };
+        assert!(
+            err(r#"variable("s", #{ initial: 1, max: 5 });"#)
+                .contains("a slider needs a variable of a number with min and max")
+        );
+        assert!(err(r#"variable("s", #{ initial: "x" });"#).contains("a slider needs"));
+        assert!(
+            RuleSet::compile(r#"variable("s", #{ initial: 1, min: 0, max: 5 });
+                room("Hall", #{ widgets: [ slider("S", variable("s"), #{ labels: ["a", "b"] }) ] });"#)
+                .unwrap_err()
+                .contains("unknown option \"labels\"")
+        );
     }
 }

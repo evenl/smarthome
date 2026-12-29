@@ -431,6 +431,7 @@ rule("Movie light", #{
 |---|---|---|
 | `toggle(label, variable(name))` | on or off | switch it. The variable must hold `true`/`false`. |
 | `selector(label, variable(name))` | the value | choose another: one of an enumeration's values, or −/+ for a number with a `step`. |
+| `slider(label, variable(name))` | a slider from the variable's `min` to its `max` | slide it. It moves by the variable's `step` (else 1), and is set when you let go. |
 | `button(label, name)` | a button | press it. Rules and triggers read it with `button(name)`. |
 | `display(label, input)` | a device value (with its unit), a variable, a rule's on/off, the clock | — |
 | `display(label, #{ inputs }, \|i\| …)` | the text a function works out from its inputs | — |
@@ -469,8 +470,8 @@ Options are a map after a widget's arguments:
 | Option | Widgets | |
 |---|---|---|
 | `size` | all | `"small"`, `"normal"` (default), `"large"` (a big value) or `"wide"` (the whole width). Only the web page uses it. |
-| `decimals` | displays of one input, selectors of a number | How many decimals a number shows, 0 to 6. Halves round up. |
-| `unit` | displays of one input, selectors of a number | Shown after a number, instead of the device model's unit. |
+| `decimals` | displays of one input, selectors of a number, sliders | How many decimals a number shows, 0 to 6. Halves round up. |
+| `unit` | displays of one input, selectors of a number, sliders | Shown after a number, instead of the device model's unit. |
 | `labels` | toggles, displays of one input | What true and false show as: `["Open", "Closed"]`, true first. A toggle shows on/off without it. |
 | `warn`, `alert` | all but buttons | A function of the value giving `true` to show it in yellow (`warn`) or red (`alert`). `alert` is asked first. A display with a function gets its text. |
 
@@ -491,7 +492,8 @@ loads, naming the options it does take.
 - **Room names** are shared by all files, ignoring case.
 - **Mistakes** are refused when the file is loaded, like other mistakes: a
   toggle on a variable that isn't true/false, a selector on a text or a
-  number without a step, an unknown variable or button.
+  number without a step, a slider on a number without `min` and `max`, an
+  unknown variable or button.
 - **In the log:** using a widget is logged at `debug`, from
   `Rooms screen · TUI pts/5` or `Rooms screen · web 192.168.86.37`.
 

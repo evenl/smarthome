@@ -11,6 +11,9 @@ use crate::app::{App, Target};
 use crate::automation::{Alarm, RoomInfo, Widget, WidgetKind, WidgetState};
 use crate::node::Value;
 
+/// The width of a slider's bar.
+const SLIDER_WIDTH: u16 = 21;
+
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let [top, help] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let [list_area, room_area] =
@@ -45,7 +48,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     }
 
     let text = if app.widgets_focused {
-        "↑↓ move · Enter/Space use · ←→ choose · Tab/Esc rooms · q quit"
+        "↑↓ move · Enter/Space use · ←→ choose · PgUp/PgDn slide · Tab/Esc rooms · q quit"
     } else {
         "↑↓ room · Tab/Enter widgets · Esc menu · q quit"
     };
@@ -61,6 +64,8 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
     let mut lines: Vec<Line> = Vec::new();
     // Where each widget was drawn: (line, x from, width), for the mouse.
     let mut places: Vec<(usize, usize, u16, u16)> = Vec::new();
+    // Where each slider's bar is: (widget, line, x).
+    let mut bars: Vec<(usize, usize, u16)> = Vec::new();
     if let Some(d) = &room.description {
         lines.push(Line::from(d.clone()).dim());
         lines.push(Line::default());
@@ -116,6 +121,11 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
                         }
                         spans.push(span);
                     }
+                    if let WidgetKind::Slider { .. } = widget.kind {
+                        // The bar starts after its "├".
+                        let x: u16 = spans.iter().map(|s| s.width() as u16).sum::<u16>() + 1;
+                        bars.push((i, lines.len(), x));
+                    }
                     spans.extend(widget_spans(app, widget, shown));
                     let to: u16 = spans.iter().map(|s| s.width() as u16).sum();
                     places.push((i, lines.len(), from, to - from));
@@ -133,6 +143,21 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
         if y < inner.bottom() {
             let width = width.min(inner.width.saturating_sub(x));
             app.hit(Rect::new(inner.x + x, y, width, 1), Target::Widget(i));
+        }
+    }
+
+    // Registered after the widgets, so a click on the bar finds it first.
+    for (i, line, x) in bars {
+        let y = inner.y + line as u16;
+        if y < inner.bottom() && x + SLIDER_WIDTH <= inner.width {
+            app.hit(
+                Rect::new(inner.x + x, y, SLIDER_WIDTH, 1),
+                Target::SliderBar {
+                    widget: i,
+                    x: inner.x + x,
+                    width: SLIDER_WIDTH,
+                },
+            );
         }
     }
 
@@ -212,6 +237,26 @@ fn widget_spans(app: &App, widget: &Widget, shown: Option<&WidgetState>) -> Vec<
                 ],
                 _ => none(),
             }
+        }
+        WidgetKind::Slider { variable } => {
+            let fraction = app
+                .variable_info(variable)
+                .zip(value.as_ref())
+                .and_then(|(info, v)| info.slider_fraction(v));
+            let Some(fraction) = fraction else {
+                return none();
+            };
+            let width = SLIDER_WIDTH as usize;
+            let at = (fraction * (width - 1) as f64).round() as usize;
+            let track: String = (0..width)
+                .map(|n| if n == at { '●' } else { '─' })
+                .collect();
+            vec![
+                Span::raw("├").dim(),
+                paint(Span::raw(track).fg(colour.unwrap_or(Color::Cyan))),
+                Span::raw("┤ ").dim(),
+                paint(Span::raw(text.unwrap_or_default()).bold()),
+            ]
         }
         WidgetKind::Button { .. } => vec![Span::styled(
             format!("[ {} ]", widget.label),

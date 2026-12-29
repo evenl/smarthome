@@ -1628,7 +1628,9 @@ impl Hub {
         let widget = &room.widgets[w];
         let options = &widget.options;
         match &widget.kind {
-            WidgetKind::Toggle { variable } | WidgetKind::Selector { variable } => {
+            WidgetKind::Toggle { variable }
+            | WidgetKind::Selector { variable }
+            | WidgetKind::Slider { variable } => {
                 let value = self
                     .variables
                     .iter()
@@ -7073,7 +7075,7 @@ pub(crate) mod tests {
         h.use_rules(
             RuleSet::compile(
                 r#"
-                variable("level", #{ initial: 25, step: 5 });
+                variable("level", #{ initial: 25, min: 0, max: 100, step: 5 });
                 variable("door", #{ initial: true });
                 room("Hall", #{
                     widgets: [
@@ -7082,6 +7084,7 @@ pub(crate) mod tests {
                         display("Lamp", value("Hall/Lamp", "state"), #{ labels: ["Lit", "Dark"] }),
                         selector("Level", variable("level"), #{ unit: "%" }),
                         toggle("Door", variable("door"), #{ labels: ["Closed", "Open"] }),
+                        slider("Slide", variable("level"), #{ unit: "%", decimals: 1, warn: |v| v > 20 }),
                         display("Fails", value("Hall/Lamp", "brightness"), #{ warn: |v| v.nope() }),
                     ],
                 });
@@ -7095,7 +7098,9 @@ pub(crate) mod tests {
         assert_eq!(state(&h, 1).text.as_deref(), Some("Dark"));
         assert_eq!(state(&h, 2).text.as_deref(), Some("25 %"));
         assert_eq!(state(&h, 3).text.as_deref(), Some("Closed"));
-        assert!(state(&h, 4).error.unwrap().starts_with("warn:"));
+        assert_eq!(state(&h, 4).text.as_deref(), Some("25.0 %"));
+        assert_eq!(state(&h, 4).alarm, Some(automation::Alarm::Warn));
+        assert!(state(&h, 5).error.unwrap().starts_with("warn:"));
         h.mqtt(
             "zigbee2mqtt/hall_lamp",
             br#"{"state":"ON","brightness":80}"#,

@@ -168,7 +168,8 @@ the right, and below them the devices of its location. How to make rooms:
 | `Tab` / `Enter` / `→` | Into the widgets |
 | `↑↓` | Choose a widget |
 | `Enter` / `Space` | Switch a toggle, press a button, a selector's next value (or click the widget) |
-| `←→`, `-`/`+` | A selector's previous or next value |
+| `←→`, `-`/`+` | A selector's previous or next value; a slider a step |
+| `PgUp` / `PgDn` | A slider a tenth of its range (or click on its bar) |
 | `Tab` / `Esc` | Back to the rooms |
 
 A selector of an enumeration lists all its values, the current one marked. A

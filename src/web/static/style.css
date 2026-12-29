@@ -283,3 +283,7 @@ svg.graph .area { touch-action: none; }
 .stepper { display: flex; gap: 8px; align-items: center; }
 .room-devices { margin-bottom: 8px; }
 .widget.size-small .press { padding: 4px 10px; }
+.slider { display: flex; gap: 10px; align-items: center; }
+.slider input[type=range] { flex: 1; min-width: 140px; accent-color: #2f6fb0; }
+.widget.warning input[type=range] { accent-color: var(--yellow); }
+.widget.alert input[type=range] { accent-color: var(--red); }

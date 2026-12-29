@@ -2726,10 +2726,25 @@ function widgetBody(widget, shown) {
     const text = shown?.text;
     return h("span.shown", { class: text === undefined || text === null ? "dim" : null }, text ?? "—");
   }
-  const id = (kind.Toggle || kind.Selector).variable;
+  const id = (kind.Toggle || kind.Selector || kind.Slider).variable;
   const v = state.automations.variables.find((x) => x.id === id);
   if (!v) return h("span.dim", "—");
   const current = variableValue(v);
+  if (kind.Slider) {
+    // Set when let go ("change"); while dragging only the value shown moves.
+    const o = widget.options || {};
+    const text = (n) => {
+      const number = o.decimals !== undefined && o.decimals !== null ? n.toFixed(o.decimals) : valueText(n);
+      return o.unit ? `${number} ${o.unit}` : number;
+    };
+    const shownValue = h("span.shown", shown?.text ?? text(current));
+    const input = h("input.slider", {
+      type: "range", min: v.min, max: v.max, step: v.step || 1, value: current,
+      oninput: () => { shownValue.textContent = text(Number(input.value)); },
+      onchange: () => { const n = Number(input.value); if (n !== current) setRoomVariable(v, n); },
+    });
+    return h("div.slider", input, shownValue);
+  }
   if (kind.Toggle) {
     return h("button.toggle", {
       class: current ? "turn-on" : null,

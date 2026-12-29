@@ -144,6 +144,7 @@ room("Living room", #{
 |---|---|
 | `toggle(label, variable(name))` | switches a `true`/`false` variable |
 | `selector(label, variable(name))` | chooses an enumeration's value, or steps a number with `step` |
+| `slider(label, variable(name))` | slides a number with `min` and `max`, by its `step` (else 1); set when let go |
 | `button(label, name)` | a button; read it with the input `button(name)` |
 | `display(label, input)` | shows an input's value: `value(…)`, `variable(…)`, `rule_state(…)`, `clock()`, … |
 | `display(label, #{ inputs }, \|i\| …)` | shows the text a function works out |
@@ -157,8 +158,8 @@ Options, as a map after a widget's arguments, e.g.
 | Option | Takes | Widgets |
 |---|---|---|
 | `size` | `"small"`, `"normal"`, `"large"`, `"wide"` | all (web only) |
-| `decimals` | `0`…`6` | displays of one input, number selectors |
-| `unit` | `"°C"` | displays of one input, number selectors |
+| `decimals` | `0`…`6` | displays of one input, number selectors, sliders |
+| `unit` | `"°C"` | displays of one input, number selectors, sliders |
 | `labels` | `["Open", "Closed"]` (true first) | toggles, displays of one input |
 | `warn`, `alert` | `\|v\| v > 60` | all but buttons: yellow / red |
 

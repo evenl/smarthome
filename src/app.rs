@@ -260,8 +260,14 @@ pub enum Target {
     Variable(usize),
     /// A room of the Rooms screen...
     Room(usize),
-    /// ...and a widget of the selected room.
+    /// ...and a widget of the selected room...
     Widget(usize),
+    /// ...and the bar of a slider: `width` cells from column `x`.
+    SliderBar {
+        widget: usize,
+        x: u16,
+        width: u16,
+    },
     /// A value in the list of an enumeration variable's values.
     VariableChoice(usize),
     /// An entry of the battery form's list popup (devices or profiles).
@@ -1395,6 +1401,12 @@ impl App {
                 self.widget_index = i;
                 self.use_widget(true);
             }
+            Target::SliderBar { widget, x, width } => {
+                self.widgets_focused = true;
+                self.widget_index = widget;
+                let fraction = f64::from(column.saturating_sub(x)) / f64::from(width.max(2) - 1);
+                self.slide_to(fraction);
+            }
             Target::MonitorListEntry(_) => {}
             Target::FilterRow(i) => {
                 self.notification_filter = Some(i);
@@ -1777,6 +1789,8 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') => self.use_widget(true),
             KeyCode::Right | KeyCode::Char('+') => self.step_widget(true),
             KeyCode::Left | KeyCode::Char('-') => self.step_widget(false),
+            KeyCode::PageUp => self.slide_tenth(true),
+            KeyCode::PageDown => self.slide_tenth(false),
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => self.widgets_focused = false,
             KeyCode::Char('q') => self.should_quit = true,
             _ => {}
@@ -1842,12 +1856,63 @@ impl App {
             WidgetKind::Display { .. } => {
                 self.notice = Some(format!("{} only shows a value", widget.label));
             }
+            WidgetKind::Slider { .. } => {
+                self.notice = Some(format!(
+                    "←→ move {} a step, PgUp/PgDn a tenth, or click on the bar",
+                    widget.label
+                ));
+            }
         }
     }
 
-    /// ←→ on a selector: the previous or next value, stopping at the ends.
+    /// The selected widget's slider: its variable's info and value.
+    fn selected_slider(&self) -> Option<(crate::automation::VariableInfo, Value)> {
+        use crate::automation::WidgetKind;
+        let Some(WidgetKind::Slider { variable }) = self
+            .room()
+            .and_then(|r| r.widgets.get(self.widget_index))
+            .map(|w| &w.kind)
+        else {
+            return None;
+        };
+        Some((
+            self.variable_info(variable)?.clone(),
+            self.variable(variable)?.clone(),
+        ))
+    }
+
+    /// PgUp/PgDn on a slider: a tenth of its range (at least a step).
+    fn slide_tenth(&mut self, up: bool) {
+        let Some((info, current)) = self.selected_slider() else {
+            return;
+        };
+        let range = info.max.unwrap_or(0.0) - info.min.unwrap_or(0.0);
+        let steps = (range / 10.0 / info.slider_step()).round().max(1.0);
+        if let Some(next) = info.slid(&current, if up { steps } else { -steps }) {
+            self.send_room_variable(&info.id, next);
+        }
+    }
+
+    /// A click on a slider's bar: the value at that point.
+    fn slide_to(&mut self, fraction: f64) {
+        let Some((info, current)) = self.selected_slider() else {
+            return;
+        };
+        if let Some(next) = info.slider_value(fraction).filter(|n| *n != current) {
+            self.send_room_variable(&info.id, next);
+        }
+    }
+
+    /// ←→ on a selector: the previous or next value, stopping at the ends;
+    /// on a slider a step.
     fn step_widget(&mut self, up: bool) {
         use crate::automation::WidgetKind;
+        if let Some((info, current)) = self.selected_slider() {
+            if let Some(next) = info.slid(&current, if up { 1.0 } else { -1.0 }) {
+                self.send_room_variable(&info.id, next);
+            }
+            return;
+        }
         let Some(WidgetKind::Selector { variable }) = self
             .room()
             .and_then(|r| r.widgets.get(self.widget_index))
