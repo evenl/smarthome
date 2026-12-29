@@ -5,7 +5,7 @@
 //! events and frontend requests, and sends the [`Event`]s it produces to
 //! every frontend. It doesn't know what kind of source data comes from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,6 +72,29 @@ type Outgoing = (
 enum Sender {
     Rule(String, bool),
     Trigger(String),
+}
+
+/// What smarthomed is doing, for the `app_state()` input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppState {
+    /// From the start until every source has connected (at most
+    /// [`START_MS`]).
+    Start,
+    Running,
+    /// Shutting down: the last pass of the rules.
+    Stopping,
+}
+
+/// The longest the start lasts when a source doesn't connect.
+const START_MS: i64 = 30_000;
+
+/// The rules that send their current state again (`resend`) in the next pass.
+#[derive(Debug, Default)]
+enum Resend {
+    #[default]
+    None,
+    All,
+    Files(BTreeSet<String>),
 }
 
 impl Sender {
@@ -272,6 +295,11 @@ pub struct Hub {
     /// The device and keys of the message being applied, for the triggers
     /// that fire on every message.
     reported: Option<(String, Vec<String>)>,
+    /// What smarthomed is doing (`app_state()`)...
+    app_state: AppState,
+    /// ...and the files just loaded again, whose inputs say "reload".
+    reloaded: BTreeSet<String>,
+    resend: Resend,
     /// Added to the clock for rule timers (tests move time forward).
     clock_offset: i64,
     /// Where home is (latitude, longitude), for the sun in `clock()`.
@@ -348,6 +376,9 @@ impl Hub {
             rule_causes: BTreeMap::new(),
             variable_causes: BTreeMap::new(),
             reported: None,
+            app_state: AppState::Start,
+            reloaded: BTreeSet::new(),
+            resend: Resend::None,
             clock_offset: 0,
             silent: BTreeMap::new(),
             started_at: history::now_ms(),
@@ -1023,6 +1054,7 @@ impl Hub {
         self.reload_profiles(false);
         self.reload_automations(false);
         self.reload_mappers(false);
+        self.check_started();
         if self.check_silence() {
             self.update_levels();
         }
@@ -1051,6 +1083,47 @@ impl Hub {
     /// The time for rule timers (unix ms).
     fn rule_clock(&self) -> i64 {
         history::now_ms() + self.clock_offset
+    }
+
+    /// The `app_state()` input's value for a rule or trigger of `file`.
+    fn app_state_value(&self, file: &str) -> Value {
+        let state = match self.app_state {
+            AppState::Start => "start",
+            AppState::Stopping => "stopping",
+            AppState::Running if self.reloaded.contains(file) => "reload",
+            AppState::Running => "running",
+        };
+        Value::Text(state.into())
+    }
+
+    /// The start is over once every source has connected, or after
+    /// [`START_MS`]: `app_state()` says "running", and the rules with
+    /// `resend` send their state again.
+    fn check_started(&mut self) {
+        if self.app_state != AppState::Start {
+            return;
+        }
+        let connected = self
+            .sources
+            .iter()
+            .all(|s| s.status == crate::protocol::ConnStatus::Connected);
+        if !connected && self.rule_clock() - self.started_at < START_MS {
+            return;
+        }
+        self.app_state = AppState::Running;
+        self.resend = Resend::All;
+        self.update_rules(true);
+        self.resend = Resend::None;
+    }
+
+    /// smarthomed is stopping: a last pass of the rules and triggers with
+    /// `app_state()` saying "stopping" (their commands go out before it
+    /// stops).
+    pub fn stopping(&mut self) {
+        self.app_state = AppState::Stopping;
+        if !self.rule_set.is_empty() {
+            self.update_rules(true);
+        }
     }
 
     /// Moves the rule timers' clock forward, then ticks.
@@ -1255,6 +1328,8 @@ impl Hub {
             return;
         }
         let mut files = BTreeMap::new();
+        // Files loaded again while running: their app_state() says "reload".
+        let mut reloaded = BTreeSet::new();
         for (name, (path, modified)) in listed {
             let before = self.automation_files.remove(&name);
             let file = match before {
@@ -1262,11 +1337,14 @@ impl Hub {
                 before => {
                     let good = before.and_then(|f| f.good);
                     match FileRules::load(&path) {
-                        Ok(rules) => LoadedFile {
-                            modified,
-                            good: Some(Arc::new(rules)),
-                            error: None,
-                        },
+                        Ok(rules) => {
+                            reloaded.insert(name.clone());
+                            LoadedFile {
+                                modified,
+                                good: Some(Arc::new(rules)),
+                                error: None,
+                            }
+                        }
                         Err(e) => LoadedFile {
                             modified,
                             good,
@@ -1327,7 +1405,18 @@ impl Hub {
             .iter()
             .filter_map(|f| Some(format!("{}: {}", f.name, f.error.as_ref()?)))
             .collect();
+        if self.app_state != AppState::Running {
+            // At the start every file says "start" (and resends after it).
+            self.use_rules(set);
+            return;
+        }
+        // One pass saying "reload" (and resending), then "running".
+        self.reloaded = reloaded.clone();
+        self.resend = Resend::Files(reloaded);
         self.use_rules(set);
+        self.reloaded.clear();
+        self.resend = Resend::None;
+        self.update_rules(true);
     }
 
     /// Starts using `set`: the states are worked out again from scratch.
@@ -1476,6 +1565,8 @@ impl Hub {
     /// One pass over the rules; true if rules set variables (so the rules
     /// reading them need another pass).
     fn update_rules_once(&mut self, force: bool) -> bool {
+        // Only the first pass resends.
+        let resend = std::mem::take(&mut self.resend);
         let infos = &self.automations.rules;
         let now = self.rule_clock();
         let names = automation::index_by_name(infos);
@@ -1514,6 +1605,7 @@ impl Hub {
                         .find(|(n, _)| n == name)
                         .map(|(_, v)| v.clone()),
                     InputSource::Clock => Some(clock.clone()),
+                    InputSource::AppState => Some(self.app_state_value(&info.file)),
                     InputSource::Rule(name) => names
                         .get(&name.to_lowercase())
                         .and_then(|&r| states[r].as_ref())
@@ -1617,6 +1709,32 @@ impl Hub {
                 (Some(RuleStatus::On), RuleStatus::Off) => Some(false),
                 _ => None,
             };
+            // Sends its current state again (it didn't just turn).
+            let resend_now = info.resend
+                && turned.is_none()
+                && matches!(status, RuleStatus::On | RuleStatus::Off)
+                && match &resend {
+                    Resend::None => false,
+                    Resend::All => true,
+                    Resend::Files(files) => files.contains(&info.file),
+                };
+            if resend_now {
+                let on = status == RuleStatus::On;
+                entries.push((
+                    Level::Debug,
+                    "Automation".into(),
+                    format!(
+                        "{} sends that it is {} again (resend)",
+                        info.name,
+                        if on { "on" } else { "off" }
+                    ),
+                ));
+                outgoing.push((
+                    self.rule_set.rule_commands(i, on, &values),
+                    causes.get(&key).cloned(),
+                    Sender::Rule(info.name.clone(), on),
+                ));
+            }
             if let Some(on) = turned {
                 // Its devices and commands, sent once all rules are done.
                 outgoing.push((
@@ -1769,6 +1887,7 @@ impl Hub {
                         .find(|(v, _)| v == id)
                         .map(|(_, v)| v.clone()),
                     InputSource::Clock => Some(clock.clone()),
+                    InputSource::AppState => Some(self.app_state_value(&info.file)),
                     InputSource::Rule(name) => self
                         .rule_states
                         .iter()
@@ -1794,6 +1913,12 @@ impl Hub {
                     // action, doesn't count.)
                     InputSource::Value { .. } => {
                         reported_inputs.contains(name) && inputs[n].is_some()
+                    }
+                    // (Its first value counts too, unless it is "running".)
+                    InputSource::AppState => {
+                        old[n] != inputs[n]
+                            && (old[n].is_some()
+                                || inputs[n] != Some(Value::Text("running".into())))
                     }
                     _ => old[n].is_some() && old[n] != inputs[n],
                 };
@@ -1915,7 +2040,7 @@ impl Hub {
             }
             InputSource::Rule(name) => rule_causes.get(&name.to_lowercase()).cloned(),
             InputSource::Variable(id) => self.variable_causes.get(id).cloned(),
-            InputSource::Clock => None,
+            InputSource::Clock | InputSource::AppState => None,
         }
     }
 
@@ -2548,6 +2673,7 @@ impl Hub {
                 if state.status != status {
                     state.status = status.clone();
                     self.emit(Event::SourceStatus { source, status });
+                    self.check_started();
                 }
             }
             SourceEvent::Received(updates) => {
@@ -3181,7 +3307,8 @@ impl Hub {
             page.keys = keys;
             page.rows = match &page.key {
                 Some(key) => {
-                    let to = history::now_ms();
+                    let now = history::now_ms();
+                    let to = q.end_ms.map_or(now, |end| end.min(now));
                     let from = q.range_ms.map_or(i64::MIN, |len| to - len);
                     let rows = history.between(&q.device_id, key, from, to, MAX_GRAPH_SAMPLES)?;
                     page.truncated = rows.len() == MAX_GRAPH_SAMPLES;
@@ -3195,7 +3322,11 @@ impl Hub {
                     page.to_ts = to;
                     rows
                 }
-                None => history.recent(&q.device_id, HISTORY_ROWS)?,
+                None => history.recent_until(
+                    &q.device_id,
+                    q.end_ms.unwrap_or(i64::MAX),
+                    HISTORY_ROWS,
+                )?,
             };
             page.total = history.count(&q.device_id)?;
             page.error = history.error();
@@ -4350,6 +4481,7 @@ pub(crate) mod tests {
             device_id: "tasmota:plug1".into(),
             key: key.map(str::to_string),
             range_ms,
+            end_ms: None,
         };
         let page = h.history_page(&query(None, None)).unwrap();
         let got: Vec<(String, String)> = page
@@ -4389,6 +4521,72 @@ pub(crate) mod tests {
             h.history_page(&query(Some("nope"), None)).unwrap().key,
             None
         );
+    }
+
+    #[test]
+    fn history_windows_can_end_in_the_past() {
+        let mut h = automated();
+        h.history = Some(memory_history());
+        let hour = 3_600_000;
+        let now = history::now_ms();
+        let hist = h.history.as_mut().unwrap();
+        // One change an hour, 10 hours back: value = hours ago.
+        for ago in (0..10i64).rev() {
+            hist.record(
+                "plain:home/freezer",
+                "temperature",
+                &Value::Number(ago as f64),
+                now - ago * hour,
+            );
+        }
+        hist.flush();
+        let query = |key: Option<&str>, range_ms: Option<i64>, end_ms: Option<i64>| HistoryQuery {
+            device_id: "plain:home/freezer".into(),
+            key: key.map(str::to_string),
+            range_ms,
+            end_ms,
+        };
+        let values = |page: &HistoryPage| -> Vec<String> {
+            page.rows.iter().map(|s| s.value.to_string()).collect()
+        };
+
+        // Two hours, ending five hours ago (a bit after the change at 5).
+        let end = now - 5 * hour + 1000;
+        let page = h
+            .history_page(&query(Some("temperature"), Some(2 * hour), Some(end)))
+            .unwrap();
+        assert_eq!((page.from_ts, page.to_ts), (end - 2 * hour, end));
+        assert_eq!(values(&page), vec!["5", "6"]);
+        assert_eq!(
+            page.start.map(|s| s.value.to_string()).as_deref(),
+            Some("7")
+        );
+
+        // Everything up to then.
+        let page = h
+            .history_page(&query(Some("temperature"), None, Some(end)))
+            .unwrap();
+        assert_eq!(values(&page), vec!["5", "6", "7", "8", "9"]);
+        assert_eq!(page.to_ts, end);
+
+        // All values: the newest changes up to then.
+        let page = h.history_page(&query(None, None, Some(end))).unwrap();
+        assert_eq!(values(&page)[..2], ["5", "6"]);
+
+        // An end in the future is now.
+        let page = h
+            .history_page(&query(
+                Some("temperature"),
+                Some(hour),
+                Some(now + 10 * hour),
+            ))
+            .unwrap();
+        assert!(page.to_ts <= history::now_ms() && page.to_ts >= now);
+
+        // Old clients don't send it.
+        let q: HistoryQuery =
+            serde_json::from_str(r#"{"device_id":"d","key":null,"range_ms":null}"#).unwrap();
+        assert_eq!(q.end_ms, None);
     }
 
     #[test]
@@ -5915,6 +6113,115 @@ pub(crate) mod tests {
                 r#"{"state":"OFF"}"#.into()
             )]
         );
+    }
+
+    #[test]
+    fn app_state_tells_rules_and_triggers_what_smarthomed_does() {
+        let dir = std::env::temp_dir().join(format!("smarthome-appstate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join(AUTOMATIONS_DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |name: &str, text: &str, secs: u64| {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        let a = r#"
+            trigger("Seen", #{
+                inputs: #{ s: app_state() },
+                when: |i| i.s != "running",
+                send: [ publish("a/state", |i, old| i.s) ],
+            });
+            rule("Lamp", #{
+                inputs: #{ m: value("Hall/Motion", "occupancy") },
+                when: |i| i.m,
+                resend: true,
+                control: [ device("Hall/Lamp", "state", "ON", "OFF") ],
+            });
+            rule("While running", #{
+                inputs: #{ s: app_state() },
+                when: |i| i.s == "running",
+            });
+        "#;
+        write("a.rhai", a, 1000);
+        write(
+            "b.rhai",
+            r#"trigger("Seen", #{ inputs: #{ s: app_state() }, when: |i| i.s != "running",
+                                  send: [ publish("b/state", |i, old| i.s) ] });"#,
+            1000,
+        );
+        let mut h = lamp_hub();
+        published(&mut h);
+        let sent = |h: &mut Hub| -> Vec<String> {
+            published(h)
+                .into_iter()
+                .map(|(topic, payload)| format!("{topic} {payload}"))
+                .collect()
+        };
+        let running = |h: &Hub| status(h, "While running") == RuleStatus::On;
+
+        // Starting: the triggers see "start"; the lamp is off.
+        h.watch_automations(&dir);
+        assert_eq!(sent(&mut h), ["a/state start", "b/state start"]);
+        assert!(!running(&h));
+        // Not before every source has connected (or the start took too long)...
+        h.on_source(0, SourceEvent::Status(ConnStatus::Connected));
+        assert!(sent(&mut h).is_empty());
+        h.advance(START_MS + 1000);
+        // ...then "running", and the lamp sends that it is off again.
+        assert!(running(&h));
+        assert_eq!(
+            sent(&mut h),
+            [r#"zigbee2mqtt/hall_lamp/set {"state":"OFF"}"#]
+        );
+        assert!(
+            h.notifications()
+                .iter()
+                .any(|n| n.text.ends_with("Lamp sends that it is off again (resend)"))
+        );
+
+        // Movement: on as usual, no resend.
+        h.mqtt("zigbee2mqtt/hall_pir", br#"{"occupancy":true}"#);
+        assert_eq!(
+            sent(&mut h),
+            [r#"zigbee2mqtt/hall_lamp/set {"state":"ON"}"#]
+        );
+        h.on_tick();
+        assert!(sent(&mut h).is_empty());
+
+        // Saving a.rhai: only its trigger sees "reload"; its lamp resends "on".
+        write("a.rhai", a, 2000);
+        h.on_tick();
+        assert_eq!(
+            sent(&mut h),
+            [
+                r#"zigbee2mqtt/hall_lamp/set {"state":"ON"}"#,
+                "a/state reload"
+            ]
+        );
+        // It says "running" again at once.
+        assert!(running(&h));
+        h.on_tick();
+        assert!(sent(&mut h).is_empty());
+
+        // Stopping: both triggers see it.
+        h.stopping();
+        assert_eq!(sent(&mut h), ["a/state stopping", "b/state stopping"]);
+        assert!(!running(&h));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_state_is_known_to_the_rule_language() {
+        assert!(RuleSet::compile(r#"rule("R", #{ inputs: #{ s: app_state() }, when: |i| i.s == "start", resend: true });"#).is_ok());
+        let err = RuleSet::compile(
+            r#"rule("R", #{ inputs: #{ s: app_state() }, when: |i| true, resend: 1 });"#,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("resend"), "{err}");
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::node::{Node, Property, Value};
 use crate::store::{Location, LocationId, SavedDevice};
 
 /// Bumped when messages change incompatibly.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// A data source's connection (e.g. to the MQTT broker).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -350,6 +350,10 @@ pub struct HistoryQuery {
     pub key: Option<String>,
     /// For one value: how far back, in ms; `None` = everything.
     pub range_ms: Option<i64>,
+    /// Where the range ends (unix ms); `None` = now. For all values: the
+    /// newest changes at or before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

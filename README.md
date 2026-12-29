@@ -90,8 +90,15 @@ So far it has:
   first, with how long each value lasted (500 at a time). The opened
   value's box is ticked; unticking it goes back to All values. Tick up to 8
   more values, also of different devices, to see their graphs stacked under
-  it over the same range (the browser remembers them; Clear removes them). It is asked
-  for again when the device reports, at most every 5 s. In My devices, a
+  it over the same range (the browser remembers them; Clear removes them).
+  The window can end in the past: ◀ and ▶ move it by half its length,
+  **Ends at** (with **Show**) picks where it ends, and **Now** goes back to
+  the live window. Dragging across a graph zooms in to that part (shown as a
+  custom length next to the range buttons; a range button keeps the end).
+  All values then shows the 1000 changes up to the end. The window is in the
+  address (`?range=2d&end=2026-12-20T18:00`), so back, reload and bookmarks
+  keep it. A window that ends now is asked for again when the device
+  reports, at most every 5 s. In My devices, a
   value's name (underlined) opens its history, and **History** the device's.
 - **Automations:** the rules and triggers by file (foldable), with their
   state; the selected one's inputs with live values, what it does, its
@@ -764,6 +771,12 @@ rule("Door opened while away", #{
     the reminder), e.g. `reset: |i| i.button == "single"` keeps a light's
     `delay_off` going. It acts when it *turns* true: a value that stays the
     same doesn't reset again.
+  - `resend: true`: when smarthomed starts (once its sources have
+    connected) and when the rule's file is loaded again, the rule sends its
+    `control` and `send_when_on`/`send_when_off` commands for its current
+    state (on or off) again, even though it didn't change. For a light that
+    should match the rule after a restart or an edit, e.g. one that was
+    switched by hand.
 
   On the Automations screen a running delay shows as a countdown next to the
   rule (`⏱ on in 3m 12s`, `⏱ off in 45s`), and the rule's timers and the
@@ -956,6 +969,38 @@ trigger("Morning", #{
 - **Rules** using the clock are worked out again every minute, so a time window opens and closes on its own.
 - **Triggers:** the clock fires a trigger only when you name it in `on`, and then it fires every minute: use `when` to pick the minute. Without `on`, a trigger fires on its other inputs and can read the time.
 
+### What smarthomed is doing
+
+`app_state()` is an input with what smarthomed is doing, as text:
+
+| Value | When |
+|---|---|
+| `"start"` | smarthomed has just started: until every source has connected (at most 30 s) |
+| `"reload"` | this file has just been loaded again (saved): one pass of its rules and triggers |
+| `"running"` | the rest of the time |
+| `"stopping"` | smarthomed is stopping: a last pass; its commands get a second to go out |
+
+```rust
+trigger("Oppstart", #{
+    inputs: #{ s: app_state() },
+    when:   |i| i.s == "start",
+    notify: "smarthomed startet",
+});
+
+rule("Lys kjeller gang", #{
+    inputs: #{ s: app_state(), m: value("Kjeller gang/Motion", "occupancy") },
+    // On at a start or reload; then off after the delay if nobody is there.
+    when:   |i| i.s == "start" || i.s == "reload" || i.m,
+    delay_off: minutes(10),
+    control: [ device("Kjeller gang/Lys", "relay/0", "on", "off") ],
+});
+```
+
+A trigger fires when the value changes, also on its first value ("start" or
+"reload"). At a start the device values are those from the history until the
+devices report again. Compare with the values you need (`i.s == "start"`):
+more values may be added later.
+
 ### Controlling devices
 
 Rules and triggers can send commands to devices:
@@ -1108,3 +1153,11 @@ phone app) can use the same messages; see `protocol.rs`.
 
     cargo test
     cargo run --example harvest_dump -- 10   # headless: listen 10 s, print all nodes
+
+## License
+
+MIT; see [LICENSE](LICENSE). You may use, change and share the code freely,
+also in your own products, as long as the copyright notice comes along.
+
+Patches and improvements are welcome (send them back if you like), but that
+is not required: forks are free to go their own way.

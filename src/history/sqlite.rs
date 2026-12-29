@@ -98,12 +98,12 @@ impl Backend for SqliteBackend {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn recent(&mut self, device_id: &str, limit: usize) -> Result<Vec<Sample>> {
+    fn recent(&mut self, device_id: &str, until: i64, limit: usize) -> Result<Vec<Sample>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT key, ts, vtype, num, txt FROM samples
-             WHERE device_id = ?1 ORDER BY ts DESC, rowid DESC LIMIT ?2",
+             WHERE device_id = ?1 AND ts <= ?2 ORDER BY ts DESC, rowid DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![device_id, limit as i64], |row| {
+        let rows = stmt.query_map(params![device_id, until, limit as i64], |row| {
             sample(device_id.to_string(), row.get(0)?, row, 1)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

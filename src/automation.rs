@@ -39,7 +39,13 @@ pub enum InputSource {
     /// The local time, to the minute ("2026-12-15 22:14"); scripts see a
     /// map with the hour, weekday, sun, ... (see [`clock_map`]).
     Clock,
+    /// What smarthomed is doing: "start", "reload" (of the input's file),
+    /// "running" or "stopping" (see [`APP_STATES`]).
+    AppState,
 }
+
+/// The values of `app_state()`.
+pub const APP_STATES: [&str; 4] = ["start", "reload", "running", "stopping"];
 
 impl InputSource {
     /// How it is shown, e.g. "Kitchen/Freezer · temperature".
@@ -49,6 +55,7 @@ impl InputSource {
             InputSource::Rule(name) => name.clone(),
             InputSource::Variable(id) => format!("variable {}", variable_name(id)),
             InputSource::Clock => "clock".into(),
+            InputSource::AppState => "app state".into(),
         }
     }
 }
@@ -96,6 +103,10 @@ pub struct RuleInfo {
     /// Whether a `reset` function restarts its timer.
     #[serde(default)]
     pub resets: bool,
+    /// Whether it sends its `control` and `send_when_*` commands for its
+    /// current state again when smarthomed starts or its file is loaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resend: bool,
     /// The variables (IDs) it sets when it turns on...
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sets_on: Vec<String>,
@@ -877,6 +888,7 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
         },
     );
     engine.register_fn("clock", || InputSource::Clock);
+    engine.register_fn("app_state", || InputSource::AppState);
     engine.register_fn("value", |device: &str, key: &str| InputSource::Value {
         device: device.trim().to_string(),
         key: key.trim().to_string(),
@@ -1259,7 +1271,7 @@ impl FileRules {
                         let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
                             format!(
                                 "Trigger \"{name}\": input \"{input}\" should be \
-                                 value(device, key), rule_state(name), variable(name) or clock(), not {}",
+                                 value(device, key), rule_state(name), variable(name), clock() or app_state(), not {}",
                                 source.type_name()
                             )
                         })?;
@@ -1409,6 +1421,7 @@ impl FileRules {
         let mut notify = Notify::None;
         let mut level = Level::Info;
         let mut description = None;
+        let mut resend = false;
         let (mut delay_on, mut delay_off, mut repeat) = (None, None, None);
         for (field, value) in fields {
             match field.as_str() {
@@ -1420,7 +1433,7 @@ impl FileRules {
                         let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
                             format!(
                                 "Rule \"{name}\": input \"{input}\" should be \
-                                 value(device, key), rule_state(name), variable(name) or clock(), not {}",
+                                 value(device, key), rule_state(name), variable(name), clock() or app_state(), not {}",
                                 source.type_name()
                             )
                         })?;
@@ -1540,11 +1553,16 @@ impl FileRules {
                         .map_err(|_| wrong(&field, "text", &value))?;
                     description = Some(text.trim().to_string()).filter(|t| !t.is_empty());
                 }
+                "resend" => {
+                    resend = value
+                        .as_bool()
+                        .map_err(|_| wrong(&field, "true or false", &value))?;
+                }
                 _ => {
                     return Err(format!(
                         "Rule \"{name}\": unknown field \"{field}\" (use inputs, when, notify, level, \
                          delay_on, delay_off, repeat, reset, set_when_on, set_when_off, control, \
-                         send_when_on, send_when_off or description)"
+                         send_when_on, send_when_off, resend or description)"
                     ));
                 }
             }
@@ -1577,6 +1595,7 @@ impl FileRules {
                 delay_off,
                 repeat,
                 resets: reset.is_some(),
+                resend,
                 sets_on: set_on.iter().map(|(v, _)| v.clone()).collect(),
                 sets_off: set_off.iter().map(|(v, _)| v.clone()).collect(),
                 controls,

@@ -1213,6 +1213,9 @@ fn timers(rule: &RuleInfo) -> Vec<String> {
     if rule.resets {
         timers.push("reset by script".into());
     }
+    if rule.resend {
+        timers.push("resends at start and reload".into());
+    }
     timers
 }
 

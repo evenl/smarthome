@@ -74,6 +74,9 @@ pub fn open_hub(config: &Config, dir: &Path) -> Result<(Hub, Vec<Box<dyn Source>
 
 /// Starts the hub task, fed by the sources' events from `sources`.
 /// `commands` go to the sources (by index), for controlling devices.
+/// How long commands sent while stopping get to go out.
+const STOPPING_SEND_TIME: Duration = Duration::from_secs(1);
+
 pub fn start(
     mut hub: Hub,
     mut sources: mpsc::Receiver<(usize, SourceEvent)>,
@@ -105,6 +108,21 @@ pub fn start(
                         let _ = reply.send(result);
                     }
                     Some(Cmd::Shutdown(done)) => {
+                        // A last pass of the rules (app_state() = "stopping");
+                        // its commands get a moment to reach the broker.
+                        hub.stopping();
+                        for event in hub.take_events() {
+                            let _ = events.send(event);
+                        }
+                        let mut sent = false;
+                        for (source, command) in hub.take_commands() {
+                            if let Some(tx) = commands.get(source) {
+                                sent |= tx.send(command).is_ok();
+                            }
+                        }
+                        if sent {
+                            tokio::time::sleep(STOPPING_SEND_TIME).await;
+                        }
                         hub.close();
                         let _ = done.send(());
                         return;

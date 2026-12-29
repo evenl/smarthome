@@ -48,13 +48,13 @@ impl Backend for MemoryBackend {
         })
     }
 
-    fn recent(&mut self, device_id: &str, limit: usize) -> Result<Vec<Sample>> {
+    fn recent(&mut self, device_id: &str, until: i64, limit: usize) -> Result<Vec<Sample>> {
         self.with(|all| {
             // Reverse insertion order, then a stable sort keeps that order for equal ts.
             let mut rows: Vec<Sample> = all
                 .iter()
                 .rev()
-                .filter(|s| s.device_id == device_id)
+                .filter(|s| s.device_id == device_id && s.ts <= until)
                 .cloned()
                 .collect();
             rows.sort_by_key(|s| std::cmp::Reverse(s.ts));
@@ -71,14 +71,14 @@ impl Backend for MemoryBackend {
         to: i64,
         limit: usize,
     ) -> Result<Vec<Sample>> {
-        let mut rows = self.recent(device_id, usize::MAX)?;
+        let mut rows = self.recent(device_id, i64::MAX, usize::MAX)?;
         rows.retain(|s| s.key == key && (from..=to).contains(&s.ts));
         rows.truncate(limit);
         Ok(rows)
     }
 
     fn before(&mut self, device_id: &str, key: &str, before: i64) -> Result<Option<Sample>> {
-        let rows = self.recent(device_id, usize::MAX)?;
+        let rows = self.recent(device_id, i64::MAX, usize::MAX)?;
         Ok(rows.into_iter().find(|s| s.key == key && s.ts < before))
     }
 

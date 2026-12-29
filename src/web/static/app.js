@@ -35,7 +35,7 @@ const state = {
   monitorForm: null,
   // History pages had, by (device, key, range); the keys each device has
   // history for; how many changes are listed.
-  hist: { cache: new Map(), keys: new Map(), shown: 500, view: null },
+  hist: { cache: new Map(), keys: new Map(), shown: 500, view: null, current: {}, windowId: null },
   // When this page saw each trigger fire (so it can stand out a moment).
   triggerSeen: new Map(), // name -> { count, at }
   // What the browser remembers (like the TUI's tui_state.toml).
@@ -1188,6 +1188,7 @@ function deviceId(spec) {
 /** How an input is labelled; a variable names what sets it. */
 function inputLabel(source, here) {
   if (source === "Clock") return "clock";
+  if (source === "AppState") return "app state";
   if (source.Value) return `${source.Value.device} · ${source.Value.key}`;
   if (source.Rule) {
     const rule = state.automations.rules.find((r) => r.name === source.Rule);
@@ -1209,6 +1210,7 @@ function timers(rule) {
   if (rule.delay_off) list.push(`off after ${durationText(rule.delay_off)}`);
   if (rule.repeat) list.push(`notify again every ${durationText(rule.repeat)}`);
   if (rule.resets) list.push("reset by script");
+  if (rule.resend) list.push("resends at start and reload");
   return list;
 }
 
@@ -2235,16 +2237,61 @@ const MAX_HISTORY_MARKS = 8;
 const HISTORY_REFRESH_MS = 5000;
 const CHANGES_STEP = 500;
 
-const historyKey = (device, key, range) => JSON.stringify([device, key, range]);
+const historyKey = (device, key, w) => JSON.stringify([device, key, w.len, w.end]);
 
-/** The history page for (device, key) over the chosen range: asked for when
- * not had yet, and again when the device reported since (at most every few
- * seconds). Returns {page, loading, error}. */
-function historyData(device, key) {
-  const range = state.ui.historyRange;
-  const id = historyKey(device, key, range);
+/** "2026-12-20T18:00" (local time; with seconds when it has them). */
+function localIso(ts) {
+  const t = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  const s = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}T${pad(t.getHours())}:${pad(t.getMinutes())}`;
+  return t.getSeconds() ? `${s}:${pad(t.getSeconds())}` : s;
+}
+
+/** The shown time window, from the address: {len (ms, null = all), end
+ * (ms, null = now), preset (index in HISTORY_RANGES, -1 = custom)}. */
+function historyWindow() {
+  const { params } = screen();
+  let preset = state.ui.historyRange;
+  let len = HISTORY_RANGES[preset][1];
+  const r = params.get("range");
+  if (r !== null) {
+    const i = HISTORY_RANGES.findIndex(([label]) => label === r);
+    if (i >= 0) { preset = i; len = HISTORY_RANGES[i][1]; }
+    else if (Number(r) >= 1000) { preset = -1; len = Math.round(Number(r)); }
+  }
+  let end = params.has("end") ? new Date(params.get("end")).getTime() : null;
+  if (!Number.isFinite(end) || end >= Date.now()) end = null;
+  return { len, end, preset };
+}
+
+/** "?range=…&end=…" for a window; "" for a preset ending now. */
+function windowQuery(w) {
+  const parts = [];
+  if (w.preset < 0) parts.push(`range=${w.len}`);
+  else if (w.end !== null) parts.push(`range=${HISTORY_RANGES[w.preset][0]}`);
+  if (w.end !== null) parts.push(`end=${localIso(w.end)}`);
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+
+/** Shows another window of the opened device/value (a new address). */
+function setWindow(w) {
+  if (w.end !== null && w.end >= Date.now()) w.end = null;
+  const i = HISTORY_RANGES.findIndex(([, len]) => len === w.len);
+  w.preset = i >= 0 ? i : -1;
+  if (w.preset >= 0 && state.ui.historyRange !== w.preset) { state.ui.historyRange = w.preset; saveUi(); }
+  const { device, key } = state.hist.current;
+  location.hash = historyLink(device, key, w);
+  render(); // also when the address stays the same (another range ending now)
+}
+
+/** The history page for (device, key) over the window: asked for when not
+ * had yet, and, when it ends now, again when the device reported since (at
+ * most every few seconds). Returns {page, loading, error}. */
+function historyData(device, key, w) {
+  const id = historyKey(device, key, w);
   let entry = state.hist.cache.get(id);
-  const stale = entry && entry.dirty && !entry.loading && Date.now() - entry.at > HISTORY_REFRESH_MS;
+  const stale = entry && entry.dirty && w.end === null && !entry.loading
+    && Date.now() - entry.at > HISTORY_REFRESH_MS;
   if (!entry || stale) {
     entry ??= { page: null, error: null };
     entry.loading = true;
@@ -2264,7 +2311,7 @@ function historyData(device, key) {
       entry.error = error;
       render();
     };
-    send({ History: { device_id: device, key, range_ms: HISTORY_RANGES[range][1] } }, done);
+    send({ History: { device_id: device, key, range_ms: w.len, end_ms: w.end } }, done);
   }
   return entry;
 }
@@ -2389,22 +2436,55 @@ function historyGraph(page, spec, title) {
   const cursor = el("line", { x1: 0, x2: 0, y1: T, y2: H - B, class: "cursor", visibility: "hidden" });
   const label = el("text", { x: 0, y: T + 12, class: "hover", visibility: "hidden" });
   svg.append(cursor, label);
+  // Dragging marks a part to zoom in to.
+  const band = el("rect", { x: 0, y: T, width: 0, height: H - T - B, class: "band", visibility: "hidden" });
+  svg.append(band);
   const area = el("rect", { x: L, y: T, width: W - L - R, height: H - T - B, class: "area" });
-  area.addEventListener("mousemove", (e) => {
+  const pxOf = (e) => {
     const box = svg.getBoundingClientRect();
-    const px = ((e.clientX - box.left) / box.width) * W;
-    const ts = from + ((px - L) / (W - L - R)) * (to - from);
-    let v = null;
-    for (const [t, value] of ys) { if (t <= ts) v = value; else break; }
-    cursor.setAttribute("x1", px); cursor.setAttribute("x2", px);
-    cursor.setAttribute("visibility", "visible");
-    label.textContent = `${fullTime(ts)}   ${v === null ? "no value" : shown(v)}`;
+    return Math.min(W - R, Math.max(L, ((e.clientX - box.left) / box.width) * W));
+  };
+  const tsOf = (px) => from + ((px - L) / (W - L - R)) * (to - from);
+  let dragFrom = null;
+  const place = (text, px) => {
+    label.textContent = text;
     const right = px > W * 0.6;
     label.setAttribute("x", right ? px - 8 : px + 8);
     label.setAttribute("text-anchor", right ? "end" : "start");
     label.setAttribute("visibility", "visible");
+  };
+  area.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    dragFrom = pxOf(e);
+    try { area.setPointerCapture(e.pointerId); } catch { /* keeps working inside the graph */ }
   });
-  area.addEventListener("mouseleave", () => {
+  area.addEventListener("pointermove", (e) => {
+    const px = pxOf(e);
+    cursor.setAttribute("x1", px); cursor.setAttribute("x2", px);
+    cursor.setAttribute("visibility", "visible");
+    if (dragFrom !== null && Math.abs(px - dragFrom) > 3) {
+      const [a, b] = [Math.min(px, dragFrom), Math.max(px, dragFrom)];
+      band.setAttribute("x", a); band.setAttribute("width", b - a);
+      band.setAttribute("visibility", "visible");
+      place(`${fullTime(tsOf(a))} – ${fullTime(tsOf(b))} (${lasted(tsOf(b) - tsOf(a))})`, px);
+      return;
+    }
+    const ts = tsOf(px);
+    let v = null;
+    for (const [t, value] of ys) { if (t <= ts) v = value; else break; }
+    place(`${fullTime(ts)}   ${v === null ? "no value" : shown(v)}`, px);
+  });
+  area.addEventListener("pointerup", (e) => {
+    if (dragFrom === null) return;
+    const px = pxOf(e);
+    const [a, b] = [Math.min(px, dragFrom), Math.max(px, dragFrom)];
+    dragFrom = null;
+    band.setAttribute("visibility", "hidden");
+    const len = Math.round(tsOf(b) - tsOf(a));
+    if (b - a > 3 && len >= 10_000) setWindow({ len, end: Math.round(tsOf(b)) });
+  });
+  area.addEventListener("pointerleave", () => {
+    if (dragFrom !== null) return;
     cursor.setAttribute("visibility", "hidden");
     label.setAttribute("visibility", "hidden");
   });
@@ -2424,8 +2504,11 @@ function toggleMark(device, key) {
   render();
 }
 
-function historyLink(device, key) {
-  return `#history/${encodeURIComponent(device)}${key ? `/${encodeURIComponent(key)}` : ""}`;
+/** The address of a device's (value's) history; on the History page it
+ * keeps the shown window (or uses `w`). */
+function historyLink(device, key, w) {
+  w ??= screen().name === "history" ? historyWindow() : null;
+  return `#history/${encodeURIComponent(device)}${key ? `/${encodeURIComponent(key)}` : ""}${w ? windowQuery(w) : ""}`;
 }
 
 function renderHistoryList(device, key) {
@@ -2470,26 +2553,48 @@ function renderHistoryList(device, key) {
     ...marked);
 }
 
-function renderRangeBar() {
-  return h("div.ranges", h("span.dim", "Range"), HISTORY_RANGES.map(([label], i) => h("button", {
-    class: i === state.ui.historyRange ? "active" : null,
-    onclick: () => {
-      state.ui.historyRange = i;
-      saveUi();
-      state.hist.cache.clear();
-      state.hist.shown = CHANGES_STEP;
-      render();
-    },
-  }, label)));
+function renderRangeBar(w) {
+  const now = Date.now();
+  const live = w.end === null;
+  const presets = HISTORY_RANGES.map(([label, len], i) => h("button", {
+    class: i === w.preset ? "active" : null,
+    onclick: () => setWindow({ len, end: w.end }),
+  }, label));
+  const custom = w.preset < 0 ? h("button.active", { title: "Zoomed in: choose a range to leave it" }, lasted(w.len)) : null;
+  const step = w.len === null ? null : Math.round(w.len / 2);
+  const back = h("button", {
+    title: step ? `Back ${lasted(step)}` : "", disabled: !step,
+    onclick: () => setWindow({ len: w.len, end: (w.end ?? now) - step }),
+  }, "◀");
+  const forward = h("button", {
+    title: step ? `Forward ${lasted(step)}` : "", disabled: !step || live,
+    onclick: () => setWindow({ len: w.len, end: w.end + step }),
+  }, "▶");
+  const field = h("input", { type: "datetime-local", step: 1, value: localIso(w.end ?? now), title: "Where the range ends" });
+  const go = () => {
+    const end = new Date(field.value).getTime();
+    if (!Number.isFinite(end)) return toast("Not a date and time", true);
+    field.blur();
+    setWindow({ len: w.len, end });
+  };
+  field.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  const to = w.end ?? now;
+  const span = w.len === null ? `everything up to ${live ? "now" : fullTime(to)}`
+    : `${fullTime(to - w.len)} – ${live ? "now" : fullTime(to)}`;
+  return h("div.window",
+    h("div.ranges", h("span.dim", "Range"), presets, custom),
+    h("div.ranges", back, forward, h("span.dim", "Ends at"), field, h("button", { onclick: go }, "Show"),
+      h("button", { class: live ? "active" : null, disabled: live, onclick: () => setWindow({ len: w.len, end: null }) }, "Now"),
+      h("span.dim.span", span)));
 }
 
 /** The graphs of the ticked values, stacked over the same range; the
  * opened value (`open`) is drawn once, above them. */
-function renderMarkedGraphs(open) {
+function renderMarkedGraphs(open, w) {
   const others = state.ui.historyMarks.filter((m) => !(open && m.device_id === open.device_id && m.key === open.key));
   return others.map((m) => {
     const title = `${deviceName(m.device_id)} · ${m.key}`;
-    const e = historyData(m.device_id, m.key);
+    const e = historyData(m.device_id, m.key, w);
     if (e.error) return h("section.panel", h("h2", title), h("div.empty.bad", `History error: ${e.error}`));
     if (!e.page) return h("section.panel", h("h2", title), h("div.empty", "Loading…"));
     const graph = e.page.key ? historyGraph(e.page, specOf(m.device_id, m.key), title) : null;
@@ -2508,7 +2613,7 @@ function moreButton(total) {
   }, `Show ${Math.min(CHANGES_STEP, total - state.hist.shown)} more (${total - state.hist.shown} not shown)`));
 }
 
-function renderChanges(device, page, key) {
+function renderChanges(device, page, key, w) {
   const rows = page.rows;
   const shown = rows.slice(0, state.hist.shown);
   if (key) {
@@ -2522,7 +2627,8 @@ function renderChanges(device, page, key) {
         return h("tr",
           h("td.dim", fullTime(s.ts)),
           h("td", { class: v.bad ? "bad" : "strong" }, v.text),
-          h("td.dim", newer ? lasted(newer.ts - s.ts) : `${lasted(now - s.ts)} (now)`));
+          h("td.dim", newer ? lasted(newer.ts - s.ts)
+            : w.end === null ? `${lasted(now - s.ts)} (now)` : `${lasted(page.to_ts - s.ts)}+ (to the end)`));
       })));
     const note = page.truncated ? h("span.dim", " (only the newest changes in the range)") : null;
     return h("section.panel",
@@ -2540,7 +2646,7 @@ function renderChanges(device, page, key) {
         h("td", { class: v.bad ? "bad" : "strong" }, v.text));
     })));
   return h("section.panel",
-    h("h2", `Newest changes of all values (${rows.length} of ${page.total})`),
+    h("h2", `${w.end === null ? "Newest changes" : `Changes up to ${fullTime(w.end)}`} of all values (${rows.length} of ${page.total})`),
     rows.length ? table : h("div.empty", "Nothing stored for this device yet."),
     moreButton(rows.length));
 }
@@ -2561,9 +2667,18 @@ function renderHistory(deviceArg, keyArg) {
   const view = `${device}\u0000${key}`;
   if (state.hist.view !== view) { state.hist.view = view; state.hist.shown = CHANGES_STEP; }
   if (state.ui.historyDevice !== device) { state.ui.historyDevice = device; saveUi(); }
-  const e = historyData(device, key);
-  const right = [renderRangeBar()];
-  const marked = renderMarkedGraphs(key ? { device_id: device, key } : null);
+  state.hist.current = { device, key };
+  const w = historyWindow();
+  // Another window: what was had for the last one isn't needed.
+  const windowId = JSON.stringify([w.len, w.end]);
+  if (state.hist.windowId !== windowId) {
+    state.hist.windowId = windowId;
+    state.hist.cache.clear();
+    state.hist.shown = CHANGES_STEP;
+  }
+  const e = historyData(device, key, w);
+  const right = [renderRangeBar(w)];
+  const marked = renderMarkedGraphs(key ? { device_id: device, key } : null, w);
   if (e.error) right.push(h("div.banner.error", `History error: ${e.error}`));
   else if (!e.page) right.push(h("section.panel", h("div.empty", "Loading…")));
   else {
@@ -2577,7 +2692,7 @@ function renderHistory(deviceArg, keyArg) {
         if (graph) right.push(graph);
       }
       right.push(...marked);
-      right.push(renderChanges(device, page, page.key));
+      right.push(renderChanges(device, page, page.key, w));
       return [h("div.history", renderHistoryList(device, key), h("div.stack", right))];
     }
   }
@@ -2588,11 +2703,14 @@ function renderHistory(deviceArg, keyArg) {
 // ---- Pages -------------------------------------------------------------------
 
 function screen() {
-  const [name, arg, more] = location.hash.replace(/^#/, "").split("/");
+  // "#history/<device>/<key>?range=2d&end=2026-12-20T18:00"
+  const [path, query = ""] = location.hash.replace(/^#/, "").split("?");
+  const params = new URLSearchParams(query);
+  const [name, arg, more] = path.split("/");
   const decode = (x) => (x ? decodeURIComponent(x) : null);
   // The old address of My devices.
-  if (name === "devices") return { name: "config", arg: "devices", more: decode(arg) };
-  return { name: name || "home", arg: decode(arg), more: decode(more) };
+  if (name === "devices") return { name: "config", arg: "devices", more: decode(arg), params };
+  return { name: name || "home", arg: decode(arg), more: decode(more), params };
 }
 
 let renderQueued = false;
@@ -2611,7 +2729,7 @@ function editing() {
   if (!active || !active.closest("#main")) return false;
   if (active.dataset.live !== undefined) return false;
   return active.tagName === "SELECT"
-    || (active.tagName === "INPUT" && ["text", "number", "password"].includes(active.type));
+    || (active.tagName === "INPUT" && ["text", "number", "password", "datetime-local"].includes(active.type));
 }
 
 function draw() {

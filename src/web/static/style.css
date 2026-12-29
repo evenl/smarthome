@@ -245,3 +245,9 @@ table.changes td { white-space: nowrap; }
 a.key { color: inherit; text-decoration: underline dotted; }
 a.key:hover { color: var(--cyan); }
 table.changes a, table.changes a:visited { color: var(--cyan); }
+.window { display: flex; flex-direction: column; gap: 6px; }
+.window input[type="datetime-local"] { width: auto; }
+.window .span { margin-left: 8px; }
+.ranges button:disabled { opacity: .4; cursor: default; }
+svg.graph .band { fill: var(--cyan); opacity: .15; }
+svg.graph .area { touch-action: none; }

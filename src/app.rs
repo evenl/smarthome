@@ -2536,6 +2536,7 @@ impl App {
             device_id: device_id.clone(),
             key: Some(key.clone()),
             range_ms: RANGES[self.history_range].1,
+            end_ms: None,
         };
         let id = self.send(
             Request::History(query),
@@ -2639,6 +2640,7 @@ impl App {
             device_id: device_id.clone(),
             key,
             range_ms: RANGES[view.range].1,
+            end_ms: None,
         };
         let id = self.send(
             Request::History(query),

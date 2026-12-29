@@ -63,9 +63,9 @@ pub trait Backend: Send {
     /// The most recently stored sample of every (device, key).
     fn latest(&mut self) -> Result<Vec<Sample>>;
 
-    /// The newest samples of a device, newest first. Samples with the same
-    /// timestamp come in reverse insertion order.
-    fn recent(&mut self, device_id: &str, limit: usize) -> Result<Vec<Sample>>;
+    /// The newest samples of a device with `ts <= until`, newest first.
+    /// Samples with the same timestamp come in reverse insertion order.
+    fn recent(&mut self, device_id: &str, until: i64, limit: usize) -> Result<Vec<Sample>>;
 
     /// Samples of one key with `from <= ts <= to` (unix ms), newest first,
     /// at most `limit`.
@@ -196,7 +196,12 @@ impl History {
 
     /// The most recent changes for a device, newest first.
     pub fn recent(&self, device_id: &str, limit: usize) -> Result<Vec<Sample>> {
-        lock(&self.backend)?.recent(device_id, limit)
+        self.recent_until(device_id, i64::MAX, limit)
+    }
+
+    /// The most recent changes for a device at or before `until`, newest first.
+    pub fn recent_until(&self, device_id: &str, until: i64, limit: usize) -> Result<Vec<Sample>> {
+        lock(&self.backend)?.recent(device_id, until, limit)
     }
 
     /// Changes of one value in a time range (unix ms), newest first.
@@ -351,7 +356,7 @@ pub(crate) mod conformance {
             .unwrap();
 
         // All value types survive a round trip.
-        let recent = b.recent("d", 10).unwrap();
+        let recent = b.recent("d", i64::MAX, 10).unwrap();
         let keys: Vec<_> = recent.iter().map(|s| (s.key.as_str(), s.ts)).collect();
         assert_eq!(
             keys,
@@ -365,8 +370,16 @@ pub(crate) mod conformance {
         );
         assert_eq!(recent[1].value, Value::Null);
         assert_eq!(recent[2].value, Value::Bool(true));
+        // Up to a time (inclusive).
+        let until: Vec<_> = b
+            .recent("d", 2000, 10)
+            .unwrap()
+            .iter()
+            .map(|s| s.ts)
+            .collect();
+        assert_eq!(until, vec![2000, 1000, 1000]);
         assert_eq!(recent[3].value, Value::Text("ON".into()));
-        assert_eq!(b.recent("d", 2).unwrap().len(), 2);
+        assert_eq!(b.recent("d", i64::MAX, 2).unwrap().len(), 2);
 
         // One key in a time range; both ends are included.
         let ts = |rows: Vec<Sample>| rows.into_iter().map(|s| s.ts).collect::<Vec<_>>();
@@ -427,7 +440,7 @@ pub(crate) mod conformance {
 
         b.prune(2000).unwrap();
         let keys: Vec<_> = b
-            .recent("d", 10)
+            .recent("d", i64::MAX, 10)
             .unwrap()
             .into_iter()
             .map(|s| s.key)
