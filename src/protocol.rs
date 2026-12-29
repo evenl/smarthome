@@ -194,7 +194,7 @@ pub struct Snapshot {
     /// Notifications for the user, oldest first.
     #[serde(default)]
     pub notifications: Vec<Notification>,
-    /// The rules of `automations.rhai`...
+    /// The rules and triggers of the automations folder...
     #[serde(default)]
     pub automations: Automations,
     /// ...and their states, in the same order.

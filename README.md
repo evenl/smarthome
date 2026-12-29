@@ -687,9 +687,7 @@ Automation rules are written in [Rhai](https://rhai.rs) scripts: every
 `.rhai` file in the folder `scripts/automation` next to the config. The daemon
 creates the folder with `examples.rhai` (commented examples) the first time it
 runs, and picks up new, changed and removed files while it runs. Split your
-rules over files as you like, e.g. one per room. (An `automations.rhai` next to
-the config, from before the folder, is no longer read; the Automations screen
-says so until you move it into the folder.)
+rules over files as you like, e.g. one per room.
 
 Rule and trigger names belong to their file, like variables: they only have
 to be unique within it, so several files can each have a `Light`, `Day` or

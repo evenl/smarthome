@@ -2708,8 +2708,6 @@ function screen() {
   const params = new URLSearchParams(query);
   const [name, arg, more] = path.split("/");
   const decode = (x) => (x ? decodeURIComponent(x) : null);
-  // The old address of My devices.
-  if (name === "devices") return { name: "config", arg: "devices", more: decode(arg), params };
   return { name: name || "home", arg: decode(arg), more: decode(more), params };
 }
 
