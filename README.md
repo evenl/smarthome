@@ -680,6 +680,9 @@ max_size_mb = 10             # then it is moved to notifications.log.1
 
 ## Automations
 
+For a short reference of all fields and helpers, see the
+[script cheat sheet](docs/scripts.md).
+
 Automation rules are written in [Rhai](https://rhai.rs) scripts: every
 `.rhai` file in the folder `scripts/automation` next to the config. The daemon
 creates the folder with `examples.rhai` (commented examples) the first time it
@@ -908,7 +911,8 @@ trigger("Button pressed", #{
   value, also when it is the same as before (a button pressed twice fires
   twice), but not a message that clears it (no value). A variable or
   `rule_state` input fires it when its value changes. It doesn't fire when the
-  daemon starts or a file is reloaded.
+  daemon starts or a file is reloaded, unless it has an `app_state()` input
+  (see [What smarthomed is doing](#what-smarthomed-is-doing)).
 - **`on`** names the inputs that fire it; the others are only read. Without
   `on`, every input fires it except the variables it sets itself (so it
   doesn't fire itself).
@@ -1068,6 +1072,8 @@ trigger("Fan button", #{
   and Enter again sends it. This works while paused too.
 
 ### Mappers
+
+(Fields and examples in short: [script cheat sheet](docs/scripts.md#mappers).)
 
 Mappers turn "set these values of this device" into the MQTT messages the
 device understands. `device(...)` and `command(...)` in rules and triggers,
