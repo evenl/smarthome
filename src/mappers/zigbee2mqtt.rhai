@@ -1,6 +1,6 @@
 // Mappers turn "set key of this device to value" into MQTT messages. The
 // automations' device(...) and command(...), and setting values by hand in
-// My devices, go through them. See the README, "Mappers".
+// My devices, go through them. See docs/mappers.md.
 //
 // The daemon wrote this file when it created the mapper folder. Without it,
 // Zigbee2MQTT devices can't be controlled: keep it, or a mapper of your own

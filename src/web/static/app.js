@@ -163,6 +163,7 @@ function applySnapshot(s) {
   state.automations = s.automations;
   state.ruleStates = s.rule_states;
   setTriggerStates(s.trigger_states, false);
+  state.roomStates = s.room_states || [];
   state.variables = new Map(s.variables);
   state.controls = s.controls || {};
   state.monitors = s.monitors || [];
@@ -201,6 +202,7 @@ function applyEvent(event) {
     case "RuleStates": state.ruleStates = data; break;
     case "TriggerStates": setTriggerStates(data, true); break;
     case "Variables": state.variables = new Map(data); break;
+    case "RoomStates": state.roomStates = data; break;
     case "Controls": state.controls = data; break;
     case "Monitors": state.monitors = data; break;
     case "MonitorStates": state.monitorStates = data; break;
@@ -1189,6 +1191,7 @@ function deviceId(spec) {
 function inputLabel(source, here) {
   if (source === "Clock") return "clock";
   if (source === "AppState") return "app state";
+  if (source.Button) return `button ${variableName(source.Button)}`;
   if (source.Value) return `${source.Value.device} · ${source.Value.key}`;
   if (source.Rule) {
     const rule = state.automations.rules.find((r) => r.name === source.Rule);
@@ -1468,7 +1471,9 @@ function inputsTable(inputs, values, here) {
         ? h("a", { href: `#automations/rule/${encodeURIComponent(source.Rule)}` }, inputLabel(source, here))
         : source.Variable
           ? h("a", { href: `#automations/variable/${encodeURIComponent(source.Variable)}` }, inputLabel(source, here))
-          : inputLabel(source, here);
+          : source.Button
+            ? h("a", { href: "#rooms" }, inputLabel(source, here))
+            : inputLabel(source, here);
       return h("tr",
         h("td", input.name),
         h("td", from),
@@ -2702,6 +2707,95 @@ function renderHistory(deviceArg, keyArg) {
 
 // ---- Pages -------------------------------------------------------------------
 
+// ---- Rooms -------------------------------------------------------------------
+
+function setRoomVariable(v, value) {
+  send({ SetVariable: { name: v.id, value, room: true } });
+}
+
+/** A widget's control or value, from what the daemon worked out. */
+function widgetBody(widget, shown) {
+  const kind = widget.kind;
+  if (shown?.error) return h("span.bad.small", shown.error);
+  if (kind.Button) {
+    return h("button.primary.press", {
+      onclick: () => send({ PressButton: { button: kind.Button.button } }),
+    }, widget.label);
+  }
+  if (kind.Display) {
+    const text = shown?.text;
+    return h("span.shown", { class: text === undefined || text === null ? "dim" : null }, text ?? "—");
+  }
+  const id = (kind.Toggle || kind.Selector).variable;
+  const v = state.automations.variables.find((x) => x.id === id);
+  if (!v) return h("span.dim", "—");
+  const current = variableValue(v);
+  if (kind.Toggle) {
+    return h("button.toggle", {
+      class: current ? "turn-on" : null,
+      title: "Switch it",
+      onclick: () => setRoomVariable(v, !current),
+    }, current ? "On" : "Off");
+  }
+  if (v.enumeration) {
+    return h("div.segmented", v.enumeration.values.map((value) => h("button", {
+      class: value === current ? "active" : null,
+      onclick: () => { if (value !== current) setRoomVariable(v, value); },
+    }, value)));
+  }
+  const step = (up) => {
+    const next = stepped(v, current, up);
+    return h("button.step", {
+      disabled: next === null,
+      title: up ? `+${valueText(v.step)}` : `−${valueText(v.step)}`,
+      onclick: () => setRoomVariable(v, next),
+    }, up ? "+" : "−");
+  };
+  return h("div.stepper", step(false), h("span.shown", valueText(current)), step(true));
+}
+
+function renderRoom(room) {
+  const states = state.roomStates.find((s) => s.name === room.name)?.widgets || [];
+  const tiles = room.widgets.map((w, i) => h("div.widget", { class: w.kind.Button ? "button" : null },
+    w.kind.Button ? null : h("span.label", w.label),
+    widgetBody(w, states[i])));
+  const parts = [h("h2", room.name, h("span.spacer"), h("span.dim.small", room.file))];
+  if (room.description) parts.push(h("p.description.dim", room.description));
+  if (tiles.length) parts.push(h("div.widgets", tiles));
+  if (room.location) {
+    const place = state.locations.find((l) => l.name.toLowerCase() === room.location.toLowerCase());
+    if (!place) {
+      parts.push(h("p.description.bad", `There is no location "${room.location}"`));
+    } else {
+      const devices = state.devices.filter((d) => d.location === place.id)
+        .sort((a, b) => displayName(a).toLowerCase().localeCompare(displayName(b).toLowerCase()));
+      parts.push(h("h3", `Devices in ${place.name}`));
+      parts.push(devices.length
+        ? h("table.room-devices", h("tbody", devices.map((d) => {
+          const node = state.nodes.get(d.id);
+          const kind = node?.recognition?.kind;
+          return h("tr.row", {
+            class: !node || node.online === false ? "offline" : null,
+            onclick: () => { location.hash = `#config/devices/${encodeURIComponent(d.id)}`; },
+          },
+          h("td", statusDot(node), " ", displayName(d)),
+          h("td.kind", kind && kind !== "unknown" ? kind : "?"),
+          h("td.dim", node ? `${age(node.last_seen)} ago` : "not seen since start"));
+        })))
+        : h("p.description.dim", "No devices"));
+    }
+  }
+  return h("section.panel.room", parts);
+}
+
+function renderRooms() {
+  const rooms = state.automations.rooms || [];
+  if (!rooms.length) {
+    return [h("div.empty", "No rooms yet. Add one to an automation file with room(\"Name\", #{ widgets: [ ... ] }).")];
+  }
+  return [h("div.rooms", rooms.map(renderRoom))];
+}
+
 function screen() {
   // "#history/<device>/<key>?range=2d&end=2026-12-20T18:00"
   const [path, query = ""] = location.hash.replace(/^#/, "").split("?");
@@ -2738,6 +2832,7 @@ function draw() {
   }
   // Monitors only when they are on (as the TUI's menu).
   document.querySelector('header nav a[data-screen="monitors"]')?.toggleAttribute("hidden", !state.monitorsEnabled);
+  document.querySelector('header nav a[data-screen="rooms"]')?.toggleAttribute("hidden", !(state.automations?.rooms || []).length);
   document.querySelector('header nav a[data-screen="history"]')?.toggleAttribute("hidden", state.synced && !state.history);
   // Don't redraw under the user's typing or an open list, nor between
   // pressing and releasing a button (the click would be lost).
@@ -2756,6 +2851,7 @@ function draw() {
   const page = name === "config" ? () => renderConfig(arg, more)
     : name === "automations" ? renderAutomations
     : name === "monitors" ? renderMonitors
+    : name === "rooms" ? renderRooms
     : name === "history" ? () => renderHistory(arg, more)
     : renderHome;
   main.replaceChildren(...page());

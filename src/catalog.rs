@@ -627,9 +627,9 @@ mod tests {
     }
 
     #[test]
-    fn readme_example_parses() {
-        let readme = include_str!("../README.md");
-        let start = readme.find("# catalog.toml (next to").unwrap();
+    fn docs_example_parses() {
+        let readme = include_str!("../docs/devices.md");
+        let start = readme.find("# catalog.toml, next to").unwrap();
         let block = &readme[start..start + readme[start..].find("```").unwrap()];
         let mut c = Catalog::builtin();
         c.add(block).unwrap();

@@ -43,6 +43,17 @@ Shown when monitors are on. See [Devices](devices.md#monitors).
 - "Add monitor" opens the form for a new one, with the same suggestions as the
   TUI. −/+ step the threshold.
 
+### Rooms
+
+Shown when there are rooms. See [Automations](automations.md#rooms).
+
+- Every room as a card, with its widgets as tiles: a switch for a toggle, a
+  button per value for an enumeration's selector, −/+ for a number's, a
+  button, and the displays' values.
+- The devices of the room's location below; click one to open it in My
+  devices.
+- A button input on the Automations page links here.
+
 ### History
 
 Shown when history is on. See [History](history.md).

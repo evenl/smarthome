@@ -8,6 +8,7 @@ connects as soon as it starts.
 - [Main menu and notifications](#main-menu-and-notifications)
 - [Configuration](#configuration)
 - [Monitors](#monitors)
+- [Rooms](#rooms)
 - [Automations](#automations)
 - [History](#history)
 
@@ -29,7 +30,8 @@ connects as soon as it starts.
 
 ## Main menu and notifications
 
-The menu has Configuration, Monitors (when they are on), Automations and Quit.
+The menu has Configuration, Monitors (when they are on), Rooms (when there
+are rooms), Automations and Quit.
 Below it, the **Notifications** panel lists what needs your attention, newest
 first.
 
@@ -153,6 +155,24 @@ Monitors without a level or threshold stay last when sorting.
 | Margin | type it |
 | Silent, and its level | `↑↓` steps through 1h, 6h, 12h, 1d, 2d, 7d and off, or type e.g. `1d12h` |
 | Text | type it; `{value}` is replaced by the value |
+
+## Rooms
+
+The rooms of the automation files on the left; the selected room's widgets on
+the right, and below them the devices of its location. How to make rooms:
+[Automations](automations.md#rooms).
+
+| Key | |
+|---|---|
+| `↑↓` | Choose a room |
+| `Tab` / `Enter` / `→` | Into the widgets |
+| `↑↓` | Choose a widget |
+| `Enter` / `Space` | Switch a toggle, press a button, a selector's next value (or click the widget) |
+| `←→`, `-`/`+` | A selector's previous or next value |
+| `Tab` / `Esc` | Back to the rooms |
+
+A selector of an enumeration lists all its values, the current one marked. A
+display shows its value, or `—` until it has one, or its error in red.
 
 ## Automations
 

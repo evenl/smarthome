@@ -10,10 +10,10 @@ their history, and automations that react to them.
 
 ```text
  sources ──▶ devices ──▶ values ──▶ automations ──▶ commands ──▶ devices
-                           │             ▲
-                           ▼             │
-                        history     variables, time,
-                        monitors    app state
+                           │             ▲   │
+                           ▼             │   ▼
+                        history     rooms, variables,
+                        monitors    time, app state
 ```
 
 - **Sources** bring in data. A source is anything that can report device
@@ -32,6 +32,9 @@ their history, and automations that react to them.
   off) and **triggers** (that fire at a moment). Their **inputs** can be device
   values, other rules, variables, the time of day and sun, and what the
   controller itself is doing. They notify you, set variables, and send commands.
+- **Rooms** gather what you want at hand for a place: toggles, selectors and
+  buttons that act as inputs to the automations, and displays of values and
+  texts from the sensors and rules.
 - **Mappers** turn a command such as "set brightness to 80" into what a
   particular kind of device understands, so automations don't need to know.
 - **Notifications** from monitors and automations are collected in one log,
@@ -58,7 +61,7 @@ live. Other frontends can use the same [protocol](docs/development.md).
 | [Devices](docs/devices.md) | Sources, recognition, device models, monitors |
 | [History](docs/history.md) | What is recorded and how to query it |
 | [Notifications](docs/notifications.md) | Levels, filters, the log file |
-| [Automations](docs/automations.md) | Rules, triggers, inputs, variables, controlling devices |
+| [Automations](docs/automations.md) | Rules, triggers, inputs, variables, controlling devices, rooms |
 | [Mappers](docs/mappers.md) | How commands reach devices |
 | [Script cheat sheet](docs/scripts.md) | Every script field and helper on one page |
 | [Development](docs/development.md) | Code layout, the protocol, adding a source |

@@ -7,6 +7,7 @@ pub(crate) mod history;
 mod locations;
 mod menu;
 mod monitors;
+mod rooms;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
@@ -34,6 +35,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Monitors => monitors::draw(f, main, app),
         Screen::History => history::draw(f, main, app),
         Screen::Automations => automations::draw(f, main, app),
+        Screen::Rooms => rooms::draw(f, main, app),
     }
     draw_status(f, status, app);
     automations::draw_choices(f, app);

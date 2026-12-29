@@ -149,7 +149,7 @@
 //     restart: ["Nobody home"],
 // });
 //
-// Controlling devices (see README "Controlling devices"):
+// Controlling devices (see docs/automations.md, "Controlling devices"):
 //
 // rule("Hall light", #{
 //     inputs:    #{ m: value("Hallway/Motion", "occupancy") },
@@ -164,10 +164,27 @@
 //     send:   [ command("Kitchen/Fan", "state", "TOGGLE") ],
 // });
 //
-// Time of day: clock() (see README "Time of day"; sunrise and sunset need
+// Time of day: clock() (see docs/automations.md, "Time of day"; sunrise and sunset need
 // [home] in smarthome.toml):
 //
 // rule("Outside light", #{
 //     inputs: #{ t: clock() },
 //     when:   |i| i.t.minutes >= i.t.sunset - 30 && i.t.hour < 23,
+// });
+//
+// A room, on the Rooms screen (see docs/automations.md, "Rooms"):
+//
+// variable("guests", #{ initial: false });
+//
+// room("Living room", #{
+//     widgets: [
+//         toggle("Guests", variable("guests")),
+//         button("Movie", "movie"),
+//         display("Temperature", value("Living room/Sensor", "temperature")),
+//     ],
+// });
+//
+// trigger("Movie time", #{
+//     inputs: #{ b: button("movie") },
+//     send:   [ command("Living room/Lamp", "brightness", 20) ],
 // });

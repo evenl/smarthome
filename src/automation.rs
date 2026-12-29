@@ -42,6 +42,9 @@ pub enum InputSource {
     /// What smarthomed is doing: "start", "reload" (of the input's file),
     /// "running" or "stopping" (see [`APP_STATES`]).
     AppState,
+    /// A button of a room, by its ID (`file.rhai::name`): `true` while it
+    /// is being pressed (one pass), else `false`.
+    Button(String),
 }
 
 /// The values of `app_state()`.
@@ -56,6 +59,7 @@ impl InputSource {
             InputSource::Variable(id) => format!("variable {}", variable_name(id)),
             InputSource::Clock => "clock".into(),
             InputSource::AppState => "app state".into(),
+            InputSource::Button(id) => format!("button {}", variable_name(id)),
         }
     }
 }
@@ -531,6 +535,82 @@ pub struct AutomationFile {
     pub error: Option<String>,
 }
 
+/// A room: widgets to see and change things, on the Rooms screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomInfo {
+    /// Unique among all files (ignoring case).
+    pub name: String,
+    /// The file it is defined in.
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A location of My devices whose devices are listed with the room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub widgets: Vec<Widget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Widget {
+    pub label: String,
+    pub kind: WidgetKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WidgetKind {
+    /// Flips a true/false variable (by ID).
+    Toggle { variable: String },
+    /// Picks the value of a variable (by ID): one of an enumeration's, or
+    /// a number in steps.
+    Selector { variable: String },
+    /// Pressing it fires the `button(name)` inputs; `button` is its ID
+    /// (`file.rhai::name`).
+    Button { button: String },
+    /// Shows the value of its one input, or (`script`) the text a
+    /// function works out from its inputs.
+    Display {
+        inputs: Vec<RuleInput>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        script: bool,
+    },
+}
+
+/// What a widget shows, worked out by the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WidgetState {
+    /// Its value: the variable's, or the one input's of a display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    /// As shown: the value with its unit, or a display's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The state of a room's widgets, in the order of [`RoomInfo::widgets`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomState {
+    pub name: String,
+    pub widgets: Vec<WidgetState>,
+}
+
+/// A widget as written in a script, before its names are resolved.
+#[derive(Clone)]
+struct WidgetDecl {
+    label: String,
+    kind: WidgetKind,
+    /// A display's function.
+    script: Option<FnPtr>,
+}
+
+/// A room as declared in a file: its variables, buttons and rules as
+/// written (names).
+struct Room {
+    info: RoomInfo,
+    scripts: Vec<Option<FnPtr>>,
+}
+
 /// Whether two values are of the same type (number, true/false, text).
 pub fn same_kind(a: &Value, b: &Value) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
@@ -690,6 +770,7 @@ struct Calls {
     triggers: Vec<(String, Map)>,
     variables: Vec<(String, Map)>,
     enumerations: Vec<(String, Array, Map)>,
+    rooms: Vec<(String, Map)>,
 }
 
 type Found = Arc<Mutex<Calls>>;
@@ -703,6 +784,7 @@ pub struct FileRules {
     triggers: Vec<Trigger>,
     variables: Vec<VarDecl>,
     enumerations: Vec<EnumDecl>,
+    rooms: Vec<Room>,
 }
 
 impl std::fmt::Debug for FileRules {
@@ -774,10 +856,11 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
             Ok(())
         },
     );
+    let calls = found.clone();
     engine.register_fn(
         "enumeration",
         move |name: &str, values: Array, fields: Map| -> Result<(), Box<rhai::EvalAltResult>> {
-            found
+            calls
                 .lock()
                 .map_err(|_| "rules are locked")?
                 .enumerations
@@ -785,9 +868,105 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
             Ok(())
         },
     );
+    let calls = found;
+    engine.register_fn(
+        "room",
+        move |name: &str, fields: Map| -> Result<(), Box<rhai::EvalAltResult>> {
+            calls
+                .lock()
+                .map_err(|_| "rules are locked")?
+                .rooms
+                .push((name.to_string(), fields));
+            Ok(())
+        },
+    );
     engine.register_fn("variable", |name: &str| {
         InputSource::Variable(name.trim().to_string())
     });
+    engine.register_type_with_name::<WidgetDecl>("Widget");
+    let variable_of = |what: &str, label: &str, input: InputSource| match input {
+        InputSource::Variable(name) => Ok(name),
+        other => Err(format!(
+            "{what}(\"{label}\", ...): give it a variable, e.g. variable(\"name\"), not {}",
+            other.label()
+        )),
+    };
+    engine.register_fn(
+        "toggle",
+        move |label: &str, input: InputSource| -> Result<WidgetDecl, Box<rhai::EvalAltResult>> {
+            Ok(WidgetDecl {
+                label: label.trim().to_string(),
+                kind: WidgetKind::Toggle {
+                    variable: variable_of("toggle", label, input)?,
+                },
+                script: None,
+            })
+        },
+    );
+    engine.register_fn(
+        "selector",
+        move |label: &str, input: InputSource| -> Result<WidgetDecl, Box<rhai::EvalAltResult>> {
+            Ok(WidgetDecl {
+                label: label.trim().to_string(),
+                kind: WidgetKind::Selector {
+                    variable: variable_of("selector", label, input)?,
+                },
+                script: None,
+            })
+        },
+    );
+    engine.register_fn("button", |label: &str, name: &str| WidgetDecl {
+        label: label.trim().to_string(),
+        kind: WidgetKind::Button {
+            button: name.trim().to_string(),
+        },
+        script: None,
+    });
+    engine.register_fn("button", |name: &str| {
+        InputSource::Button(name.trim().to_string())
+    });
+    engine.register_fn("display", |label: &str, input: InputSource| WidgetDecl {
+        label: label.trim().to_string(),
+        kind: WidgetKind::Display {
+            inputs: vec![RuleInput {
+                name: "value".into(),
+                source: input,
+            }],
+            script: false,
+        },
+        script: None,
+    });
+    engine.register_fn(
+        "display",
+        |label: &str, inputs: Map, f: FnPtr| -> Result<WidgetDecl, Box<rhai::EvalAltResult>> {
+            let label = label.trim().to_string();
+            let mut list = Vec::new();
+            for (name, source) in inputs {
+                let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
+                    format!(
+                        "display(\"{label}\", ...): input \"{name}\" should be value(device, key), \
+                         rule_state(name), variable(name), clock(), app_state() or button(name), not {}",
+                        source.type_name()
+                    )
+                })?;
+                list.push(RuleInput {
+                    name: name.to_string(),
+                    source,
+                });
+            }
+            if list.is_empty() {
+                return Err(format!("display(\"{label}\", ...): give it inputs").into());
+            }
+            Ok(WidgetDecl {
+                label,
+                kind: WidgetKind::Display {
+                    inputs: list,
+                    script: true,
+                },
+                script: Some(f),
+            })
+        },
+    );
     engine.register_type_with_name::<ControlInfo>("Control");
     engine.register_type_with_name::<CommandDecl>("Command");
     engine.register_fn(
@@ -1097,6 +1276,18 @@ impl FileRules {
             }
             triggers.push(trigger);
         }
+        let mut rooms: Vec<Room> = Vec::new();
+        for (room, fields) in found.rooms {
+            let mut room = Self::check_room(room.trim(), fields)?;
+            room.info.file = name.to_string();
+            if rooms
+                .iter()
+                .any(|r| r.info.name.eq_ignore_ascii_case(&room.info.name))
+            {
+                return Err(format!("There are two rooms named \"{}\"", room.info.name));
+            }
+            rooms.push(room);
+        }
         Ok(Self {
             name: name.to_string(),
             engine,
@@ -1105,11 +1296,83 @@ impl FileRules {
             triggers,
             variables,
             enumerations,
+            rooms,
         })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    fn check_room(name: &str, fields: Map) -> Result<Room, String> {
+        if name.is_empty() {
+            return Err("A room has no name".into());
+        }
+        let what = format!("Room \"{name}\"");
+        let text = |field: &str, d: &Dynamic| -> Result<Option<String>, String> {
+            d.clone()
+                .into_string()
+                .map(|t| Some(t.trim().to_string()).filter(|t| !t.is_empty()))
+                .map_err(|_| format!("{what}: {field} should be a text, not {}", d.type_name()))
+        };
+        let (mut description, mut location) = (None, None);
+        let mut widgets = Vec::new();
+        for (field, value) in fields {
+            match field.as_str() {
+                "description" => description = text(&field, &value)?,
+                "location" => location = text(&field, &value)?,
+                "widgets" => {
+                    let list = value.clone().try_cast::<Array>().ok_or_else(|| {
+                        format!(
+                            "{what}: widgets should be a list, e.g. [ toggle(...), display(...) ], not {}",
+                            value.type_name()
+                        )
+                    })?;
+                    for w in list {
+                        let w = w.clone().try_cast::<WidgetDecl>().ok_or_else(|| {
+                            format!(
+                                "{what}: a widget should be toggle(...), selector(...), button(...) \
+                                 or display(...), not {}",
+                                w.type_name()
+                            )
+                        })?;
+                        if w.label.is_empty() {
+                            return Err(format!("{what}: a widget has no label"));
+                        }
+                        if let WidgetKind::Button { button } = &w.kind
+                            && button.is_empty()
+                        {
+                            return Err(format!("{what}: button \"{}\" has no name", w.label));
+                        }
+                        widgets.push(w);
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "{what}: unknown field \"{field}\" (use widgets, location or description)"
+                    ));
+                }
+            }
+        }
+        if widgets.is_empty() && location.is_none() {
+            return Err(format!("{what}: give it widgets or a location"));
+        }
+        Ok(Room {
+            info: RoomInfo {
+                name: name.to_string(),
+                file: String::new(),
+                description,
+                location,
+                widgets: widgets
+                    .iter()
+                    .map(|w| Widget {
+                        label: w.label.clone(),
+                        kind: w.kind.clone(),
+                    })
+                    .collect(),
+            },
+            scripts: widgets.into_iter().map(|w| w.script).collect(),
+        })
     }
 
     fn check_enumeration(name: &str, values: Array, fields: Map) -> Result<EnumDecl, String> {
@@ -1271,7 +1534,7 @@ impl FileRules {
                         let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
                             format!(
                                 "Trigger \"{name}\": input \"{input}\" should be \
-                                 value(device, key), rule_state(name), variable(name), clock() or app_state(), not {}",
+                                 value(device, key), rule_state(name), variable(name), clock(), app_state() or button(name), not {}",
                                 source.type_name()
                             )
                         })?;
@@ -1433,7 +1696,7 @@ impl FileRules {
                         let source = source.clone().try_cast::<InputSource>().ok_or_else(|| {
                             format!(
                                 "Rule \"{name}\": input \"{input}\" should be \
-                                 value(device, key), rule_state(name), variable(name), clock() or app_state(), not {}",
+                                 value(device, key), rule_state(name), variable(name), clock(), app_state() or button(name), not {}",
                                 source.type_name()
                             )
                         })?;
@@ -1701,6 +1964,10 @@ pub struct RuleSet {
     triggers: Vec<(usize, usize)>,
     /// ...and with its variables resolved.
     trigger_infos: Vec<TriggerInfo>,
+    /// Each room as (file, room) indices, in file order...
+    rooms: Vec<(usize, usize)>,
+    /// ...and with its variables, buttons and rules resolved.
+    room_infos: Vec<RoomInfo>,
     /// Indices into `infos`, each rule after the rules it uses.
     order: Vec<usize>,
     /// Global variables first, then each file's own.
@@ -1943,6 +2210,7 @@ impl RuleSet {
         // and triggers are named per file (see `resolve_rule`).
         let mut global_types: HashMap<String, (usize, Enumeration)> = HashMap::new();
         let mut global_vars: HashMap<String, usize> = HashMap::new();
+        let mut room_names: HashMap<String, usize> = HashMap::new();
         for (f, file) in files.iter().enumerate() {
             let clash = |what: &str, name: &str, other: usize| {
                 Err(vec![(
@@ -1959,6 +2227,14 @@ impl RuleSet {
                 if let Some(&other) = global_vars.get(&v.name) {
                     return clash("Global variable", &v.name, other);
                 }
+            }
+            for r in &file.rooms {
+                if let Some(&other) = room_names.get(&r.info.name.to_lowercase()) {
+                    return clash("Room", &r.info.name, other);
+                }
+            }
+            for r in &file.rooms {
+                room_names.insert(r.info.name.to_lowercase(), f);
             }
             for e in file.enumerations.iter().filter(|e| e.global) {
                 global_types.insert(e.enumeration.name.clone(), (f, e.enumeration.clone()));
@@ -2040,6 +2316,37 @@ impl RuleSet {
         }
         let mut variables = globals;
         variables.extend(locals);
+        // The buttons of the rooms: (file, name).
+        let mut buttons: Vec<(usize, String)> = Vec::new();
+        for (f, file) in files.iter().enumerate() {
+            for w in file.rooms.iter().flat_map(|r| &r.info.widgets) {
+                if let WidgetKind::Button { button } = &w.kind
+                    && !buttons.iter().any(|(bf, b)| *bf == f && b == button)
+                {
+                    buttons.push((f, button.clone()));
+                }
+            }
+        }
+        // The button `name` means in file `f`: its own, else the one of
+        // that name in another file.
+        let resolve_button = |f: usize, name: &str| -> Result<String, String> {
+            let id = |bf: usize| format!("{}::{name}", files[bf].name);
+            if buttons.iter().any(|(bf, b)| *bf == f && b == name) {
+                return Ok(id(f));
+            }
+            let others: Vec<usize> = buttons
+                .iter()
+                .filter(|(_, b)| b == name)
+                .map(|(bf, _)| *bf)
+                .collect();
+            match others.as_slice() {
+                [one] => Ok(id(*one)),
+                [] => Err(format!(
+                    "there is no button \"{name}\"; put button(label, \"{name}\") in a room"
+                )),
+                _ => Err(format!("several files have a button \"{name}\"")),
+            }
+        };
         // The rules, with rule and variable references resolved.
         let mut rules = Vec::new();
         let mut infos = Vec::new();
@@ -2080,6 +2387,10 @@ impl RuleSet {
                             Err((n, e)) if n == f => failed
                                 .push((f, format!("Rule \"{}\": {e} for rule_state", info.short))),
                             Err(other_file) => failed.push(other_file),
+                        },
+                        InputSource::Button(name) => match resolve_button(f, name) {
+                            Ok(id) => input.source = InputSource::Button(id),
+                            Err(e) => failed.push((f, format!("Rule \"{}\": {e}", info.short))),
                         },
                         _ => {}
                     }
@@ -2129,6 +2440,10 @@ impl RuleSet {
                             Err((n, e)) if n == f => problem(format!("{e} for rule_state")),
                             Err(other_file) => later.push(other_file),
                         },
+                        InputSource::Button(name) => match resolve_button(f, name) {
+                            Ok(id) => input.source = InputSource::Button(id),
+                            Err(e) => problem(e),
+                        },
                         _ => {}
                     }
                 }
@@ -2150,6 +2465,103 @@ impl RuleSet {
                 trigger_infos.push(info);
             }
         }
+        let mut rooms = Vec::new();
+        let mut room_infos = Vec::new();
+        for (f, file) in files.iter().enumerate() {
+            let resolve = |name: &str| {
+                variables
+                    .iter()
+                    .find(|v| v.name == name && v.file.as_deref() == Some(&file.name))
+                    .or_else(|| {
+                        variables
+                            .iter()
+                            .find(|v| v.name == name && v.file.is_none())
+                    })
+            };
+            for (r, room) in file.rooms.iter().enumerate() {
+                let mut info = room.info.clone();
+                let room_name = info.name.clone();
+                let mut later = Vec::new();
+                for w in &mut info.widgets {
+                    let label = w.label.clone();
+                    let mut problem = |text: String| {
+                        failed.push((f, format!("Room \"{room_name}\": {label}: {text}")))
+                    };
+                    let missing = |name: &str| {
+                        format!(
+                            "there is no variable \"{name}\"; declare it with \
+                             variable(\"{name}\", #{{ initial: ... }})"
+                        )
+                    };
+                    match &mut w.kind {
+                        WidgetKind::Toggle { variable } => match resolve(variable) {
+                            Some(v) if matches!(v.initial, Value::Bool(_)) => {
+                                *variable = v.id.clone()
+                            }
+                            Some(v) => problem(format!(
+                                "a toggle needs a variable of true or false; {} holds {}",
+                                v.name,
+                                kind_name(&v.initial)
+                            )),
+                            None => problem(missing(variable)),
+                        },
+                        WidgetKind::Selector { variable } => match resolve(variable) {
+                            Some(v)
+                                if v.enumeration.is_some()
+                                    || (matches!(v.initial, Value::Number(_))
+                                        && v.step.is_some()) =>
+                            {
+                                *variable = v.id.clone()
+                            }
+                            Some(v) => problem(format!(
+                                "a selector needs a variable of an enumeration, or a number \
+                                 with a step; {} holds {}",
+                                v.name,
+                                v.type_text()
+                            )),
+                            None => problem(missing(variable)),
+                        },
+                        WidgetKind::Button { button } => {
+                            *button = format!("{}::{button}", file.name);
+                        }
+                        WidgetKind::Display { inputs, .. } => {
+                            for input in inputs {
+                                match &input.source {
+                                    InputSource::Variable(name) => match resolve(name) {
+                                        Some(v) => {
+                                            input.source = InputSource::Variable(v.id.clone())
+                                        }
+                                        None => problem(missing(name)),
+                                    },
+                                    InputSource::Rule(other) => {
+                                        match resolve_rule(files, f, other) {
+                                            Ok(name) => input.source = InputSource::Rule(name),
+                                            Err((n, e)) if n == f => {
+                                                problem(format!("{e} for rule_state"))
+                                            }
+                                            Err(other_file) => later.push(other_file),
+                                        }
+                                    }
+                                    InputSource::Button(name) => match resolve_button(f, name) {
+                                        Ok(id) => input.source = InputSource::Button(id),
+                                        Err(e) => problem(e),
+                                    },
+                                    InputSource::Value { device, key }
+                                        if device.is_empty() || key.is_empty() =>
+                                    {
+                                        problem("a value needs a device and a key".into())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                failed.extend(later);
+                rooms.push((f, r));
+                room_infos.push(info);
+            }
+        }
         if !failed.is_empty() {
             return Err(failed);
         }
@@ -2167,6 +2579,8 @@ impl RuleSet {
             infos,
             triggers,
             trigger_infos,
+            rooms,
+            room_infos,
             order,
             variables,
             home: None,
@@ -2253,9 +2667,46 @@ impl RuleSet {
             .collect()
     }
 
-    /// No rules and no triggers.
+    /// The rooms (all files, in file order), for the frontends.
+    pub fn rooms(&self) -> &[RoomInfo] {
+        &self.room_infos
+    }
+
+    /// The text display `widget` of room `room` works out from its input
+    /// values (one per input).
+    pub fn display_text(
+        &self,
+        room: usize,
+        widget: usize,
+        values: &[Value],
+    ) -> Result<String, String> {
+        let (f, r) = self.rooms[room];
+        let file = &self.files[f];
+        let Some(script) = &file.rooms[r].scripts[widget] else {
+            return Err("it has no function".into());
+        };
+        let WidgetKind::Display { inputs, .. } = &self.room_infos[room].widgets[widget].kind else {
+            return Err("it isn't a display".into());
+        };
+        let map: Map = inputs
+            .iter()
+            .zip(values)
+            .map(|(input, value)| {
+                (
+                    input.name.as_str().into(),
+                    self.script_value(&input.source, value),
+                )
+            })
+            .collect();
+        script
+            .call::<Dynamic>(&file.engine, &file.ast, (map,))
+            .map(|d| d.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    /// No rules, triggers or rooms.
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.triggers.is_empty()
+        self.rules.is_empty() && self.triggers.is_empty() && self.rooms.is_empty()
     }
 
     /// The triggers (all files, in file order), for the frontends.
@@ -3080,5 +3531,121 @@ mod tests {
         );
         // The clock doesn't fire a trigger unless it is in `on`.
         assert_eq!(set.trigger_infos()[0].on, ["b"]);
+    }
+
+    #[test]
+    fn rooms_hold_widgets_of_the_files_variables_and_buttons() {
+        let set = RuleSet::compile(
+            r#"
+            enumeration("Mode", ["home", "away"]);
+            variable("mode", #{ type: "Mode", initial: "home" });
+            variable("guests", #{ initial: false });
+            variable("level", #{ initial: 50, min: 0, max: 100, step: 10 });
+            room("Living room", #{
+                location: "Stue",
+                description: "Downstairs",
+                widgets: [
+                    toggle("Guests", variable("guests")),
+                    selector("Mode", variable("mode")),
+                    selector("Level", variable("level")),
+                    button("Movie", "movie"),
+                    display("Temperature", value("Stue/Sensor", "temperature")),
+                    display("Light", rule_state("Movie light")),
+                    display("Status", #{ m: variable("mode"), l: variable("level") },
+                            |i| `${i.m} at ${i.l}`),
+                ],
+            });
+            rule("Movie light", #{
+                inputs: #{ b: button("movie") },
+                when: |i| i.b,
+            });
+            "#,
+        )
+        .unwrap();
+        let room = &set.rooms()[0];
+        assert_eq!(room.name, "Living room");
+        assert_eq!(room.location.as_deref(), Some("Stue"));
+        assert_eq!(room.widgets.len(), 7);
+        assert_eq!(
+            room.widgets[0].kind,
+            WidgetKind::Toggle {
+                variable: "test.rhai::guests".into()
+            }
+        );
+        assert_eq!(
+            room.widgets[3].kind,
+            WidgetKind::Button {
+                button: "test.rhai::movie".into()
+            }
+        );
+        let WidgetKind::Display { inputs, script } = &room.widgets[5].kind else {
+            panic!()
+        };
+        assert_eq!(
+            inputs[0].source,
+            InputSource::Rule("test/Movie light".into())
+        );
+        assert!(!script);
+        assert_eq!(
+            set.infos()[0].inputs[0].source,
+            InputSource::Button("test.rhai::movie".into())
+        );
+        let text = set.display_text(0, 6, &[Value::Number(30.0), Value::Text("away".into())]);
+        assert_eq!(text.unwrap(), "away at 30.0");
+    }
+
+    #[test]
+    fn rooms_with_mistakes_are_refused() {
+        let err = |text: &str| RuleSet::compile(text).unwrap_err();
+        let vars = r#"variable("n", #{ initial: 1 }); variable("b", #{ initial: false });"#;
+        let room =
+            |widgets: &str| format!(r#"{vars} room("Hall", #{{ widgets: [ {widgets} ] }});"#);
+        assert!(
+            err(&room(r#"toggle("N", variable("n"))"#))
+                .contains("a toggle needs a variable of true or false")
+        );
+        assert!(err(&room(r#"selector("B", variable("b"))"#)).contains("a selector needs"));
+        assert!(err(&room(r#"selector("N", variable("n"))"#)).contains("a selector needs"));
+        assert!(err(&room(r#"toggle("X", variable("x"))"#)).contains("no variable \"x\""));
+        assert!(
+            err(&room(r#"toggle("V", value("Hall/Lamp", "state"))"#))
+                .contains("give it a variable")
+        );
+        assert!(err(&room(r#""hello""#)).contains("a widget should be"));
+        assert!(
+            err(&format!(r#"{vars} room("Hall", #{{ widget: [] }});"#)).contains("unknown field")
+        );
+        assert!(err(&format!(r#"{vars} room("Hall", #{{}});"#)).contains("widgets or a location"));
+        assert!(
+            err(r#"room("A", #{ location: "x" }); room("a", #{ location: "y" });"#)
+                .contains("two rooms")
+        );
+        assert!(
+            err(r#"rule("R", #{ inputs: #{ b: button("nope") }, when: |i| i.b });"#)
+                .contains("there is no button \"nope\"")
+        );
+        // Room names are shared by all files; a button can be another file's.
+        let (set, errors) = RuleSet::compile_files(&[
+            (
+                "a.rhai",
+                r#"room("Hall", #{ widgets: [ button("Go", "go") ] });"#,
+            ),
+            ("b.rhai", r#"room("hall", #{ location: "Hall" });"#),
+            (
+                "c.rhai",
+                r#"trigger("T", #{ inputs: #{ b: button("go") }, notify: "go" });"#,
+            ),
+        ]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .1
+                .contains("Room \"hall\" is also defined in a.rhai")
+        );
+        assert_eq!(set.file_names(), ["a.rhai", "c.rhai"]);
+        assert_eq!(
+            set.trigger_infos()[0].inputs[0].source,
+            InputSource::Button("a.rhai::go".into())
+        );
     }
 }

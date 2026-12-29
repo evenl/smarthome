@@ -9,7 +9,7 @@ on the Automations screen and logged, and its last good version keeps running.
 
 | Folder | What |
 |---|---|
-| `scripts/automation/*.rhai` | rules, triggers, variables, enumerations |
+| `scripts/automation/*.rhai` | rules, triggers, variables, enumerations, rooms |
 | `scripts/mapper/*.rhai` | mappers: how to send values to a kind of device |
 
 ## Automations
@@ -26,6 +26,7 @@ What a rule or trigger reads. Declared in `inputs: #{ name: … }`, read as
 | `rule_state(name)` | `true` while that rule is on (`"file/Name"` for another file's rule if the name is ambiguous) |
 | `clock()` | the local time, to the minute (see below) |
 | `app_state()` | `"start"`, `"reload"`, `"running"` or `"stopping"` (see below) |
+| `button(name)` | a room's button: `true` for one pass when pressed (see `room` below) |
 
 Numbers arrive as decimals (`21.0`). An input without a value is `()`; a rule
 waits until all its inputs have one.
@@ -80,7 +81,8 @@ A condition that is on or off. Commands go out when it *turns* on or off.
 
 Fires at a moment, e.g. a button press. A device value fires it on every
 message that has the value (also the same value again); a variable,
-`rule_state` or `app_state()` input when its value changes.
+`rule_state` or `app_state()` input when its value changes; a `button(name)`
+input on each press.
 
 | Field | Takes | |
 |---|---|---|
@@ -116,6 +118,37 @@ Values are kept in `variables.toml`. Read with `variable("name")` in
 `inputs`; set with `set`, `set_when_on`/`set_when_off`, or by hand on the
 Automations screen. `const NAME = …;` at the top of a file is a constant
 (`global::NAME` inside `fn` functions).
+
+### `room(name, #{ … })`
+
+```rust
+room("Living room", #{
+    location: "Living room",
+    widgets: [
+        toggle("Guests", variable("guests")),
+        selector("Mode", variable("mode")),
+        button("Movie", "movie"),
+        display("Temperature", value("Living room/Sensor", "temperature")),
+        display("Status", #{ m: variable("mode") }, |i| `Mode: ${i.m}`),
+    ],
+});
+```
+
+| Field | Takes | |
+|---|---|---|
+| `widgets` | `[ toggle(…), … ]` | the widgets, in order |
+| `location` | `"Name"` | also list that location's devices |
+| `description` | `"text"` | shown under the name |
+
+| Widget | |
+|---|---|
+| `toggle(label, variable(name))` | switches a `true`/`false` variable |
+| `selector(label, variable(name))` | chooses an enumeration's value, or steps a number with `step` |
+| `button(label, name)` | a button; read it with the input `button(name)` |
+| `display(label, input)` | shows an input's value: `value(…)`, `variable(…)`, `rule_state(…)`, `clock()`, … |
+| `display(label, #{ inputs }, \|i\| …)` | shows the text a function works out |
+
+Room names are shared by all files; a room needs widgets or a location.
 
 ### Helpers
 

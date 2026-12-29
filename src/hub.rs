@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::automation::{
-    self, AutomationFile, FileRules, InputSource, RuleSet, RuleState, RuleStatus, Sent,
-    TriggerState,
+    self, AutomationFile, FileRules, InputSource, RoomState, RuleSet, RuleState, RuleStatus, Sent,
+    TriggerState, WidgetKind, WidgetState,
 };
 use crate::battery::{self, ProfileSet};
 use crate::catalog::Catalog;
@@ -295,6 +295,10 @@ pub struct Hub {
     /// The device and keys of the message being applied, for the triggers
     /// that fire on every message.
     reported: Option<(String, Vec<String>)>,
+    /// The button (ID) being pressed, for its `button(name)` inputs.
+    pressed: Option<String>,
+    /// What each room's widgets show (in the order of `automations.rooms`).
+    room_states: Vec<RoomState>,
     /// What smarthomed is doing (`app_state()`)...
     app_state: AppState,
     /// ...and the files just loaded again, whose inputs say "reload".
@@ -376,6 +380,8 @@ impl Hub {
             rule_causes: BTreeMap::new(),
             variable_causes: BTreeMap::new(),
             reported: None,
+            pressed: None,
+            room_states: Vec::new(),
             app_state: AppState::Start,
             reloaded: BTreeSet::new(),
             resend: Resend::None,
@@ -1429,6 +1435,7 @@ impl Hub {
         self.automations.rules = set.infos();
         self.automations.triggers = set.trigger_infos();
         self.automations.variables = set.variables().to_vec();
+        self.automations.rooms = set.rooms().to_vec();
         // Variables keep their value (or the saved one) if it still fits.
         let variables: Vec<(String, Value)> = set
             .variables()
@@ -1467,7 +1474,7 @@ impl Hub {
 
     /// Sets a variable (by the user), and works out the rules again.
     /// `id` is the variable's ID (for a global variable, its name).
-    fn set_variable(&mut self, id: &str, value: Value) -> Result<String, String> {
+    fn set_variable(&mut self, id: &str, value: Value, room: bool) -> Result<String, String> {
         let info = self
             .automations
             .variables
@@ -1484,11 +1491,175 @@ impl Hub {
         // Set by hand: no device behind it.
         let id = info.id.clone();
         self.variable_causes.remove(&id);
-        let source = self.by_hand("Automations screen");
+        let source = self.by_hand(if room {
+            "Rooms screen"
+        } else {
+            "Automations screen"
+        });
         self.log(Level::Debug, &source, entry, false);
         self.variables_changed();
         self.update_rules(false);
         Ok(message)
+    }
+
+    /// Presses a button of a room (by ID): its `button(name)` inputs are
+    /// true for one pass of the rules, and fire the triggers.
+    fn press_button(&mut self, id: &str) -> Result<String, String> {
+        let (room, label) = self
+            .automations
+            .rooms
+            .iter()
+            .find_map(|r| {
+                r.widgets
+                    .iter()
+                    .find(|w| matches!(&w.kind, WidgetKind::Button { button } if button == id))
+                    .map(|w| (r.name.clone(), w.label.clone()))
+            })
+            .ok_or_else(|| format!("There is no button \"{id}\""))?;
+        let source = self.by_hand("Rooms screen");
+        self.log(
+            Level::Debug,
+            &source,
+            format!("{room}: {label} pressed"),
+            false,
+        );
+        self.pressed = Some(id.to_string());
+        self.update_rules(false);
+        self.pressed = None;
+        self.update_rules(false);
+        Ok(format!("Pressed {label}"))
+    }
+
+    pub fn room_states(&self) -> &[RoomState] {
+        &self.room_states
+    }
+
+    /// The value an input of a room's widget has now (none while it has
+    /// none); an error for a device that isn't there.
+    fn input_value(
+        &self,
+        source: &InputSource,
+        file: &str,
+        clock: &Value,
+    ) -> Result<Option<Value>, String> {
+        Ok(match source {
+            InputSource::Value { device, key } => {
+                let id = self.resolve_device(device)?;
+                self.nodes
+                    .get(&id)
+                    .and_then(|n| n.properties.get(key))
+                    .map(|p| p.value.clone())
+                    .filter(|v| *v != Value::Null)
+            }
+            InputSource::Variable(id) => self
+                .variables
+                .iter()
+                .find(|(v, _)| v == id)
+                .map(|(_, v)| v.clone()),
+            InputSource::Clock => Some(clock.clone()),
+            InputSource::AppState => Some(self.app_state_value(file)),
+            InputSource::Button(id) => Some(Value::Bool(self.pressed.as_ref() == Some(id))),
+            InputSource::Rule(name) => self
+                .rule_states
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(name))
+                .and_then(|s| match s.status {
+                    RuleStatus::On => Some(Value::Bool(true)),
+                    RuleStatus::Off => Some(Value::Bool(false)),
+                    _ => None,
+                }),
+        })
+    }
+
+    /// An input's value as a display shows it: a device value with its
+    /// unit, a rule as on or off.
+    fn input_text(&self, source: &InputSource, value: &Value) -> String {
+        match (source, value) {
+            (InputSource::Value { device, key }, v) => self
+                .resolve_device(device)
+                .ok()
+                .and_then(|id| self.nodes.get(&id))
+                .and_then(|n| n.recognition.model.as_ref())
+                .and_then(|model| model.value(key))
+                .map_or_else(|| v.to_string(), |spec| spec.display(v)),
+            (InputSource::Rule(_), Value::Bool(on)) => if *on { "on" } else { "off" }.into(),
+            (_, v) => v.to_string(),
+        }
+    }
+
+    /// Works out what the rooms' widgets show, and tells the frontends
+    /// when it changed.
+    fn update_rooms(&mut self) {
+        let clock = self.clock_value();
+        let mut states = Vec::new();
+        for (r, room) in self.rule_set.rooms().iter().enumerate() {
+            let widgets = room
+                .widgets
+                .iter()
+                .enumerate()
+                .map(|(w, widget)| match &widget.kind {
+                    WidgetKind::Toggle { variable } | WidgetKind::Selector { variable } => {
+                        let value = self
+                            .variables
+                            .iter()
+                            .find(|(id, _)| id == variable)
+                            .map(|(_, v)| v.clone());
+                        WidgetState {
+                            text: value.as_ref().map(|v| v.to_string()),
+                            value,
+                            error: None,
+                        }
+                    }
+                    WidgetKind::Button { .. } => WidgetState::default(),
+                    WidgetKind::Display { inputs, script } => {
+                        let mut values = Vec::new();
+                        for input in inputs {
+                            match self.input_value(&input.source, &room.file, &clock) {
+                                Ok(v) => values.push(v),
+                                Err(e) => {
+                                    return WidgetState {
+                                        error: Some(e),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                        }
+                        if !script {
+                            let value = values.into_iter().next().flatten();
+                            WidgetState {
+                                text: value
+                                    .as_ref()
+                                    .map(|v| self.input_text(&inputs[0].source, v)),
+                                value,
+                                error: None,
+                            }
+                        } else if values.iter().all(Option::is_some) {
+                            let values: Vec<Value> = values.into_iter().flatten().collect();
+                            match self.rule_set.display_text(r, w, &values) {
+                                Ok(text) => WidgetState {
+                                    text: Some(text),
+                                    ..Default::default()
+                                },
+                                Err(e) => WidgetState {
+                                    error: Some(e),
+                                    ..Default::default()
+                                },
+                            }
+                        } else {
+                            WidgetState::default()
+                        }
+                    }
+                })
+                .collect();
+            states.push(RoomState {
+                name: room.name.clone(),
+                widgets,
+            });
+        }
+        if states != self.room_states {
+            self.room_states = states;
+            self.emit(Event::RoomStates(self.room_states.clone()));
+        }
     }
 
     /// Saves the variables and tells the frontends.
@@ -1542,15 +1713,20 @@ impl Hub {
     fn update_rules(&mut self, force: bool) {
         let mut force = force;
         let mut reported = self.reported.take();
+        // A button press fires the triggers once.
+        let mut pressing = self.pressed.clone();
         for _ in 0..MAX_VARIABLE_ROUNDS {
             let rules_set = self.update_rules_once(force);
-            let triggers_set = self.update_triggers(reported.take().as_ref());
+            let triggers_set =
+                self.update_triggers(reported.take().as_ref(), pressing.take().as_deref());
             if !rules_set && !triggers_set {
+                self.update_rooms();
                 self.save_state();
                 return;
             }
             force = false;
         }
+        self.update_rooms();
         self.save_state();
         let error = format!(
             "The rules keep changing variables (stopped after {MAX_VARIABLE_ROUNDS} rounds); \
@@ -1606,6 +1782,9 @@ impl Hub {
                         .map(|(_, v)| v.clone()),
                     InputSource::Clock => Some(clock.clone()),
                     InputSource::AppState => Some(self.app_state_value(&info.file)),
+                    InputSource::Button(id) => {
+                        Some(crate::node::Value::Bool(self.pressed.as_ref() == Some(id)))
+                    }
                     InputSource::Rule(name) => names
                         .get(&name.to_lowercase())
                         .and_then(|&r| states[r].as_ref())
@@ -1844,7 +2023,11 @@ impl Hub {
     /// Fires the triggers: those on a device value when `reported` (the
     /// device and keys of a message) has it, those on a variable or rule
     /// when its value changed. True if they set variables.
-    fn update_triggers(&mut self, reported: Option<&(String, Vec<String>)>) -> bool {
+    fn update_triggers(
+        &mut self,
+        reported: Option<&(String, Vec<String>)>,
+        pressed: Option<&str>,
+    ) -> bool {
         if self.automations.triggers.is_empty() && self.trigger_states.is_empty() {
             return false;
         }
@@ -1888,6 +2071,7 @@ impl Hub {
                         .map(|(_, v)| v.clone()),
                     InputSource::Clock => Some(clock.clone()),
                     InputSource::AppState => Some(self.app_state_value(&info.file)),
+                    InputSource::Button(id) => Some(Value::Bool(self.pressed.as_ref() == Some(id))),
                     InputSource::Rule(name) => self
                         .rule_states
                         .iter()
@@ -1914,6 +2098,8 @@ impl Hub {
                     InputSource::Value { .. } => {
                         reported_inputs.contains(name) && inputs[n].is_some()
                     }
+                    // A press of the button.
+                    InputSource::Button(id) => pressed == Some(id.as_str()),
                     // (Its first value counts too, unless it is "running".)
                     InputSource::AppState => {
                         old[n] != inputs[n]
@@ -2040,7 +2226,7 @@ impl Hub {
             }
             InputSource::Rule(name) => rule_causes.get(&name.to_lowercase()).cloned(),
             InputSource::Variable(id) => self.variable_causes.get(id).cloned(),
-            InputSource::Clock | InputSource::AppState => None,
+            InputSource::Clock | InputSource::AppState | InputSource::Button(_) => None,
         }
     }
 
@@ -2871,9 +3057,10 @@ impl Hub {
             } => self
                 .set_device_value(&device_id, &key, value)
                 .map(Reply::Done),
-            Request::SetVariable { name, value } => {
-                self.set_variable(&name, value).map(Reply::Done)
+            Request::SetVariable { name, value, room } => {
+                self.set_variable(&name, value, room).map(Reply::Done)
             }
+            Request::PressButton { button } => self.press_button(&button).map(Reply::Done),
             Request::RestartTimer { rule } => self.reset_timer(&rule, false).map(Reply::Done),
             Request::CancelTimer { rule } => self.reset_timer(&rule, true).map(Reply::Done),
             Request::History(query) => self
@@ -2898,6 +3085,7 @@ impl Hub {
             automations: self.automations.clone(),
             rule_states: self.rule_states.clone(),
             trigger_states: self.trigger_states.clone(),
+            room_states: self.room_states.clone(),
             variables: self.variables.clone(),
             history: self.history.as_ref().map(|h| h.backend_name().to_string()),
             window_level: self.window_level,
@@ -5069,8 +5257,8 @@ pub(crate) mod tests {
             h
         };
         let mut h = start(0);
-        h.set_variable("motion", Value::Bool(true)).unwrap();
-        h.set_variable("motion", Value::Bool(false)).unwrap();
+        h.set_variable("motion", Value::Bool(true), false).unwrap();
+        h.set_variable("motion", Value::Bool(false), false).unwrap();
         assert_eq!(status(&h, "Light"), RuleStatus::On, "its delay_off runs");
         assert_eq!(h.trigger_states()[0].count, 2);
         drop(h);
@@ -5094,8 +5282,8 @@ pub(crate) mod tests {
 
         // The delay ran out while stopped: it acts at start, and says so.
         let mut h = start(0);
-        h.set_variable("motion", Value::Bool(true)).unwrap();
-        h.set_variable("motion", Value::Bool(false)).unwrap();
+        h.set_variable("motion", Value::Bool(true), false).unwrap();
+        h.set_variable("motion", Value::Bool(false), false).unwrap();
         h.take_commands();
         drop(h);
         let mut h = start(60 * 60_000);
@@ -5731,11 +5919,13 @@ pub(crate) mod tests {
         h.request(Request::SetVariable {
             name: "test.rhai::on".into(),
             value: Value::Bool(false),
+            room: false,
         })
         .unwrap();
         h.request(Request::SetVariable {
             name: "test.rhai::on".into(),
             value: Value::Bool(true),
+            room: false,
         })
         .unwrap();
         assert_eq!(source(&h, "Light on"), "Automation");
@@ -6620,6 +6810,7 @@ pub(crate) mod tests {
             h.request(Request::SetVariable {
                 name: "alarm".into(),
                 value: Value::Bool(true),
+                room: false,
             }),
             Ok(Reply::Done("Set alarm to true".into()))
         );
@@ -6630,6 +6821,7 @@ pub(crate) mod tests {
             h.request(Request::SetVariable {
                 name: "alarm".into(),
                 value: Value::Number(1.0),
+                room: false,
             })
             .unwrap_err()
             .contains("holds true or false")
@@ -6638,6 +6830,7 @@ pub(crate) mod tests {
             h.request(Request::SetVariable {
                 name: "nope".into(),
                 value: Value::Number(1.0),
+                room: false,
             })
             .is_err()
         );
@@ -6645,6 +6838,7 @@ pub(crate) mod tests {
         h.request(Request::SetVariable {
             name: "opened".into(),
             value: Value::Number(0.0),
+            room: false,
         })
         .unwrap();
         assert_eq!(status(&h, "Often"), RuleStatus::Off);
@@ -6669,6 +6863,7 @@ pub(crate) mod tests {
         h.request(Request::SetVariable {
             name: "opened".into(),
             value: Value::Number(7.0),
+            room: false,
         })
         .unwrap();
         let text = std::fs::read_to_string(dir.join(VARIABLES_FILE)).unwrap();
@@ -6702,14 +6897,112 @@ pub(crate) mod tests {
         h.request(Request::SetVariable {
             name: "x".into(),
             value: Value::Bool(true),
+            room: false,
         })
         .unwrap();
         h.request(Request::SetVariable {
             name: "x".into(),
             value: Value::Bool(false),
+            room: false,
         })
         .unwrap();
         let error = h.snapshot().automations.error.unwrap_or_default();
         assert!(error.contains("keep changing variables"), "{error}");
+    }
+
+    #[test]
+    fn rooms_show_values_and_their_widgets_drive_the_rules() {
+        let mut h = lamp_hub();
+        h.use_rules(
+            RuleSet::compile(
+                r#"
+                enumeration("Mode", ["home", "away"]);
+                variable("mode", #{ type: "Mode", initial: "home" });
+                variable("guests", #{ initial: false });
+                variable("presses", #{ initial: 0 });
+                room("Hall", #{
+                    location: "Hall",
+                    widgets: [
+                        toggle("Guests", variable("guests")),
+                        selector("Mode", variable("mode")),
+                        button("Lamp on", "lamp"),
+                        display("Brightness", value("Hall/Lamp", "brightness")),
+                        display("Lamp rule", rule_state("Lamp")),
+                        display("Status", #{ m: variable("mode"), n: variable("presses") },
+                                |i| `${i.m}, pressed ${i.n}`),
+                        display("Missing", value("Hall/Nothing", "x")),
+                    ],
+                });
+                rule("Lamp", #{
+                    inputs: #{ b: button("lamp") },
+                    when: |i| i.b,
+                    delay_off: minutes(5),
+                    control: [ device("Hall/Lamp", "state", "ON", "OFF") ],
+                });
+                trigger("Count", #{
+                    inputs: #{ b: button("lamp") },
+                    set: #{ presses: |v, i| v + 1 },
+                });
+                "#,
+            )
+            .unwrap(),
+        );
+        published(&mut h);
+        let texts = |h: &Hub| -> Vec<String> {
+            h.room_states()[0]
+                .widgets
+                .iter()
+                .map(|w| w.text.clone().or(w.error.clone()).unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(h.automations.rooms[0].name, "Hall");
+        let shown = texts(&h);
+        assert_eq!(shown[..3], ["false", "home", ""]);
+        assert_eq!(shown[4..6], ["off", "home, pressed 0.0"]);
+        assert!(shown[6].contains("Nothing"), "{shown:?}");
+        assert!(shown[3].starts_with("10"), "{shown:?}");
+
+        // Pressing the button: the rule turns on (and stays on for its
+        // delay), the trigger fires once.
+        h.request(Request::PressButton {
+            button: "test.rhai::lamp".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            published(&mut h),
+            [(
+                "zigbee2mqtt/hall_lamp/set".to_string(),
+                r#"{"state":"ON"}"#.to_string()
+            )]
+        );
+        assert_eq!(status(&h, "Lamp"), RuleStatus::On);
+        assert_eq!(texts(&h)[4..6], ["on", "home, pressed 1.0"]);
+        assert!(
+            h.notifications()
+                .iter()
+                .any(|n| n.source == "Rooms screen" && n.text == "Hall: Lamp on pressed")
+        );
+        assert!(
+            h.request(Request::PressButton {
+                button: "nope".into()
+            })
+            .is_err()
+        );
+
+        // A toggle sets its variable.
+        h.request(Request::SetVariable {
+            name: "test.rhai::guests".into(),
+            value: Value::Bool(true),
+            room: true,
+        })
+        .unwrap();
+        assert_eq!(texts(&h)[0], "true");
+        assert!(
+            h.notifications()
+                .iter()
+                .any(|n| n.source == "Rooms screen" && n.text.starts_with("guests = true"))
+        );
+        let snapshot = h.snapshot();
+        assert_eq!(snapshot.room_states, h.room_states());
     }
 }

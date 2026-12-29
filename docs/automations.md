@@ -20,6 +20,7 @@ All fields and helpers on one page: [script cheat sheet](scripts.md).
 - [Time of day](#time-of-day)
 - [What smarthomed is doing](#what-smarthomed-is-doing)
 - [Controlling devices](#controlling-devices)
+- [Rooms](#rooms)
 - [Names and files](#names-and-files)
 
 ## Rules
@@ -51,6 +52,7 @@ rule("Door opened while away", #{
 | `variable(name)` | A variable's value. See [Variables](#variables). |
 | `clock()` | The local time. See [Time of day](#time-of-day). |
 | `app_state()` | What smarthomed is doing. See [What smarthomed is doing](#what-smarthomed-is-doing). |
+| `button(name)` | A room's button: `true` while it is pressed. See [Rooms](#rooms). |
 
 - A rule is worked out again whenever one of its inputs changes.
 - Until every input has a value, the rule is "waiting" and keeps its
@@ -150,6 +152,7 @@ trigger("Button pressed", #{
 - A **variable** or **`rule_state`** input fires it when its value changes.
 - An **`app_state()`** input fires it when it changes, also at a start or
   reload. Other inputs don't fire it at a start or reload.
+- A **`button(name)`** input fires it each time the button is pressed.
 - **`on`** names the inputs that fire it; the others are only read. Without
   `on`, every input fires it, except `clock()` and the variables it sets
   itself.
@@ -387,6 +390,71 @@ trigger("Fan button", #{
   `p` again resumes. The pause lasts until the daemon restarts.
 - **By hand:** `c` on My devices sets a device's values through its mapper,
   also while paused.
+
+## Rooms
+
+A room gathers what you want at hand for one place: switches and choices you
+set, buttons you press, and values you watch. Rooms are shown on the Rooms
+screen of the [TUI](tui.md#rooms) and the [web page](web.md#rooms).
+
+```rust
+enumeration("Mode", ["home", "away", "night"]);
+variable("mode", #{ type: "Mode", initial: "home" });
+variable("guests", #{ initial: false });
+variable("level", #{ initial: 60, min: 0, max: 100, step: 10 });
+
+room("Living room", #{
+    description: "Downstairs",
+    location: "Living room",       // also list this location's devices
+    widgets: [
+        toggle("Guests", variable("guests")),
+        selector("Mode", variable("mode")),
+        selector("Light level", variable("level")),
+        button("Movie", "movie"),
+        display("Temperature", value("Living room/Sensor", "temperature")),
+        display("Movie light", rule_state("Movie light")),
+        display("Status", #{ m: variable("mode"), g: variable("guests") },
+                |i| if i.g { `${i.m}, with guests` } else { i.m }),
+    ],
+});
+
+rule("Movie light", #{
+    inputs:    #{ b: button("movie"), level: variable("level") },
+    when:      |i| i.b,
+    delay_off: hours(2),
+    control:   [ device("Living room/Lamp", "state", "ON", "OFF") ],
+    send_when_on: [ command("Living room/Lamp", "brightness", |i| i.level * 2.54) ],
+});
+```
+
+| Widget | Shows | You can |
+|---|---|---|
+| `toggle(label, variable(name))` | on or off | switch it. The variable must hold `true`/`false`. |
+| `selector(label, variable(name))` | the value | choose another: one of an enumeration's values, or −/+ for a number with a `step`. |
+| `button(label, name)` | a button | press it. Rules and triggers read it with `button(name)`. |
+| `display(label, input)` | a device value (with its unit), a variable, a rule's on/off, the clock | — |
+| `display(label, #{ inputs }, \|i\| …)` | the text a function works out from its inputs | — |
+
+**Room fields:** `widgets` (a list), `location` (the name of a location in My
+devices) and `description`. A room needs widgets or a location.
+
+- **Toggles and selectors** set variables, as setting them on the
+  Automations screen does. So the rules that read the variable follow at
+  once, and the value survives a restart.
+- **A button** is `true` for one pass of the rules when pressed, then
+  `false` again. A trigger with it fires once per press. A rule with
+  `when: |i| i.b` turns on and starts its `delay_off`; without a delay it
+  turns off at once. `reset: |i| i.b` restarts a running delay.
+- **Button names** belong to their file. `button("movie")` means the file's
+  own button, else the one of that name in another file.
+- **A display** with a function shows "—" until all its inputs have a value.
+  Numbers arrive as decimals; write `${i.n.to_int()}` for a whole number.
+- **Room names** are shared by all files, ignoring case.
+- **Mistakes** are refused when the file is loaded, like other mistakes: a
+  toggle on a variable that isn't true/false, a selector on a text or a
+  number without a step, an unknown variable or button.
+- **In the log:** using a widget is logged at `debug`, from
+  `Rooms screen · TUI pts/5` or `Rooms screen · web 192.168.86.37`.
 
 ## Names and files
 
