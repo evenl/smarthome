@@ -1,8 +1,7 @@
 # Script cheat sheet
 
-Short reference for automation and mapper scripts. The README
-([Automations](../README.md#automations), [Mappers](../README.md#mappers))
-has the longer explanations.
+Short reference for automation and mapper scripts. The longer explanations
+are in [Automations](automations.md) and [Mappers](mappers.md).
 
 Scripts are [Rhai](https://rhai.rs). Each `.rhai` file in the folder is read;
 saving a file reloads it while smarthomed runs. A file with a mistake is shown

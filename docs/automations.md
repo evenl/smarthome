@@ -1,0 +1,407 @@
+# Automations
+
+Automations are [Rhai](https://rhai.rs) scripts in `scripts/automation/`, next
+to the config. Every `.rhai` file there is read. Split your rules over files as
+you like, e.g. one per room.
+
+- **Reloading:** new, changed and removed files are picked up while the daemon
+  runs. Saving a file is enough.
+- **Mistakes:** a file with a mistake is marked ✖ on the Automations screen and
+  logged. Its last good version keeps running; the other files go on.
+- **First run:** the daemon creates the folder with `examples.rhai`, a file of
+  commented examples.
+
+All fields and helpers on one page: [script cheat sheet](scripts.md).
+
+- [Rules](#rules)
+- [Timers](#timers)
+- [Triggers](#triggers)
+- [Variables](#variables)
+- [Time of day](#time-of-day)
+- [What smarthomed is doing](#what-smarthomed-is-doing)
+- [Controlling devices](#controlling-devices)
+- [Names and files](#names-and-files)
+
+## Rules
+
+A rule is a condition that is on or off. It declares its inputs, so the
+Automations screen can draw what it is connected to.
+
+```rust
+rule("Freezer warm", #{
+    inputs: #{ temp: value("Kitchen/Freezer", "temperature") },
+    when:   |i| i.temp > -12,
+    notify: |i| `Freezer is at ${i.temp} °C`,
+});
+
+rule("Door opened while away", #{
+    inputs: #{ away: rule_state("Nobody home"),
+               back: value("Back door", "contact") },
+    when:   |i| i.away && !i.back,
+    notify: "The back door opened while nobody is home",
+});
+```
+
+### Inputs
+
+| Input | Value |
+|---|---|
+| `value(device, key)` | A device's value. Name the device `"Location/Name"` as in My devices, or `"Name"` when only one device has that name. A device ID works too. |
+| `rule_state(name)` | `true` while that rule is on. Rules can build on each other, but not in a loop. |
+| `variable(name)` | A variable's value. See [Variables](#variables). |
+| `clock()` | The local time. See [Time of day](#time-of-day). |
+| `app_state()` | What smarthomed is doing. See [What smarthomed is doing](#what-smarthomed-is-doing). |
+
+- A rule is worked out again whenever one of its inputs changes.
+- Until every input has a value, the rule is "waiting" and keeps its
+  notification as it was.
+- Numbers arrive as decimals (`21.0`), so `${i.temp}` shows `-3.0` for a whole
+  number.
+- Comparing values of different types (a text with a number) gives `false`.
+- A device that is renamed or moved turns the rule into an error, naming what
+  it can't find, until the file is fixed.
+
+### Fields
+
+| Field | |
+|---|---|
+| `inputs` | Required. A map of name → input. |
+| `when` | Required. A function from the inputs to `true` (on) or `false` (off). |
+| `notify` | `true` (the rule's name), a text, or a function of the inputs giving the text. |
+| `level` | The notification's level: `"error"`, `"warn"`, `"info"` (default), `"debug"` or `"trace"`. |
+| `description` | Shown on the Automations screen. |
+| `delay_on`, `delay_off`, `repeat`, `reset` | See [Timers](#timers). |
+| `set_when_on`, `set_when_off` | Set variables. See [Variables](#variables). |
+| `control`, `send_when_on`, `send_when_off`, `resend` | Send commands. See [Controlling devices](#controlling-devices). |
+
+### Notifications
+
+- A rule's notification appears when the rule turns on.
+- It is marked as ended when the rule turns off. It stays in the log until you
+  dismiss it.
+- A dismissed notification comes back only after the rule has been off.
+- The notification names the device behind it, e.g.
+  `Automation · Porch/Motion`. That is the device whose change made the
+  condition true, followed through variables and `rule_state`.
+
+## Timers
+
+Times are written `seconds(n)`, `minutes(n)` or `hours(n)`.
+
+| Field | What it does |
+|---|---|
+| `delay_on` | The condition must hold this long before the rule turns on ("the door has been open 5 minutes"). If it stops holding meanwhile, the wait starts over. |
+| `delay_off` | The rule stays on this long after the condition stops holding ("10 minutes after the last motion"). If it holds again meanwhile, the rule just stays on. |
+| `repeat` | While the rule is on, its notification is raised again this often, even if it was dismissed. Needs `notify`; at most every 10 s. |
+| `reset` | A function of the inputs, like `when`. When it *turns* true, a running delay starts over from the full time. With no delay running, the reminder starts over. |
+
+```rust
+rule("Door left open", #{
+    inputs:   #{ door: value("Hallway/Front door", "contact") },
+    when:     |i| !i.door,
+    delay_on: minutes(5),
+    notify:   "The front door has been open for 5 minutes",
+    repeat:   minutes(15),
+});
+```
+
+- **On the Automations screen** a running delay shows as a countdown next to
+  the rule: `⏱ on in 3m 12s`, `⏱ off in 45s`. The rule's timers and next
+  reminder are listed below its diagram.
+- **Restarts and reloads:** a running delay continues where it was. The
+  states are kept in `automation_state.toml`. A delay that ran out while the
+  daemon was stopped takes effect at the start, and the log says so: "(its
+  delay ran out at 14:43, while the daemon was stopped)".
+
+### By hand
+
+| Key | Where | What it does |
+|---|---|---|
+| `r` | a rule, Automations screen | Starts its running delay over. With no delay running, starts the reminder over. |
+| `c` | a rule, Automations screen | Ends the running delay now, so the rule follows its condition at once. Asks first (`y` ends it). With no delay running, stops the reminders until the rule turns off. |
+| `z` | a notification, main menu | Snoozes it: it comes back in an hour if the rule is still on. |
+
+These are logged at `info`, naming the frontend, e.g.
+`Automations screen · TUI pts/5 | bathroom/Light: delay ended by hand`.
+
+## Triggers
+
+A rule is on or off. A trigger instead fires at a moment, e.g. when a button is
+pressed.
+
+```rust
+variable("presses", #{ initial: 0 });
+
+trigger("Button pressed", #{
+    inputs:  #{ b: value("Hallway/Button", "action"), n: variable("presses") },
+    on:      ["b"],                          // optional: the inputs that fire it
+    when:    |i, old| i.b == "single",       // optional filter
+    set:     #{ presses: |v, i| v + 1 },     // set variables
+    notify:  |i| `Pressed ${i.b}`,           // a notification
+    restart: ["Hall light"],                 // restart rules' timers
+});
+```
+
+**What fires it:**
+
+- A **device value** fires it on every message that has the value, also when
+  it is the same as before. A button pressed twice fires twice. A message that
+  clears the value doesn't.
+- A **variable** or **`rule_state`** input fires it when its value changes.
+- An **`app_state()`** input fires it when it changes, also at a start or
+  reload. Other inputs don't fire it at a start or reload.
+- **`on`** names the inputs that fire it; the others are only read. Without
+  `on`, every input fires it, except `clock()` and the variables it sets
+  itself.
+- **`clock()`** fires it only when named in `on`, and then every minute.
+
+**Fields:**
+
+| Field | |
+|---|---|
+| `when` | Optional. Decides whether it acts this time. Can take the values before the change: `\|i, old\|`. |
+| `set` | Set variables: `#{ n: \|v, i, old\| v + 1 }` or a fixed value. All or none are set when one fails. |
+| `notify` | A notification for each firing: `true`, a text, or `\|i, old\| …`. |
+| `level` | As for rules. |
+| `send` | Commands. See [Controlling devices](#controlling-devices). |
+| `restart` | Rules whose running delay starts over (else their reminder), as `r` does by hand. |
+| `description` | Shown on the Automations screen. |
+
+A trigger needs at least one of `set`, `notify`, `send` or `restart`.
+
+- **`old`:** inputs without a value are `()`. A temperature jump:
+  `when: |i, old| old.t != () && i.t - old.t > 2`.
+- **On the Automations screen** triggers are listed with `↯` and how often they
+  fired, e.g. `↯ Doorbell 3×`. One that just fired is yellow for a few seconds;
+  one with a problem is red.
+- **Loops:** rules see the variables a trigger set at once. A trigger that
+  keeps firing itself through variables is stopped after 10 rounds, like
+  rules.
+
+## Variables
+
+Variables hold a value: a number, `true`/`false` or a text. Declare each one
+with its initial value, which also fixes its type.
+
+```rust
+variable("away", #{ initial: false, description: "Set when leaving" });
+variable("opened", #{ initial: 0 });
+
+rule("Back door opened", #{
+    inputs:      #{ back: value("Back door", "contact") },
+    when:        |i| !i.back,
+    set_when_on: #{ opened: |v, i| v + 1 },   // v: the variable's value now
+});
+
+rule("Opened while away", #{
+    inputs: #{ away: variable("away"), n: variable("opened") },
+    when:   |i| i.away && i.n > 0,
+    notify: |i| `The back door was opened ${i.n} times while away`,
+    set_when_off: #{ opened: 0 },             // or just the new value
+});
+```
+
+- **Reading:** `variable("name")` in `inputs`, like a device value.
+- **Setting:** `set_when_on` / `set_when_off` set variables when the rule
+  *turns* on or off: not while it stays on, and not when the daemon starts.
+  Each entry is a function of the current value and the inputs, or a fixed
+  value of the variable's type. Triggers use `set`. You can also set them by
+  hand on the Automations screen.
+- **Loops:** rules reading the variable are worked out again at once. Rules
+  that keep changing variables back and forth are stopped after 10 rounds with
+  an error.
+- **Saved:** values are kept in `variables.toml`, so they survive a restart. A
+  variable whose type changed starts from its initial value.
+- **Ranges:** a number can have `min`, `max` and `step`:
+  `variable("level", #{ initial: 50, min: 0, max: 100, step: 10 });`. A value
+  outside the range is refused, whoever sets it: the rule or trigger shows the
+  error and the variable keeps its value. `step` is how much `←→` change it on
+  the Automations screen.
+- **Scope:** a variable belongs to its file. Other files can't see it and can
+  have their own of the same name. In `variables.toml` it is saved as
+  `"file.rhai::name"`, so renaming the file starts it over. `global: true`
+  shares it with all files.
+
+### Enumerations
+
+An enumeration is a type with a list of values. A variable of it holds one of
+them.
+
+```rust
+enumeration("Mode", ["home", "away", "night"], #{ global: true });
+variable("mode", #{ type: "Mode", initial: "home", global: true });
+
+rule("Night", #{
+    inputs: #{ mode: variable("mode") },
+    when:   |i| i.mode == "night",
+});
+```
+
+- In scripts the values are texts: `i.mode == "away"`.
+- A value that isn't in the list is refused, and the initial value must be one
+  of them.
+- An enumeration belongs to its file unless it has `global: true`. A variable
+  uses its file's enumeration of that name, else the global one.
+
+### Constants and functions
+
+- `const LIMIT = -12;` at the top of a file can be used by name in its rules.
+- Inside your own `fn` functions write `global::LIMIT`: Rhai functions can't
+  see outside variables otherwise.
+- Constants and `fn` functions belong to their file.
+
+## Time of day
+
+`clock()` is an input with the local time, to the minute.
+
+```rust
+rule("Night light", #{
+    inputs: #{ m: value("Bathroom/Motion", "occupancy"), t: clock() },
+    when:   |i| i.m && (i.t.hour >= 22 || i.t.hour < 6),
+});
+
+rule("Outside light", #{
+    inputs: #{ t: clock() },
+    when:   |i| i.t.minutes >= i.t.sunset - 30 && i.t.hour < 23,
+});
+
+trigger("Morning", #{
+    inputs: #{ t: clock() },
+    on:     ["t"],
+    when:   |i| i.t.time == "07:00" && !i.t.weekend,
+    notify: "Good morning",
+});
+```
+
+| Field | |
+|---|---|
+| `hour`, `minute` | |
+| `minutes` | Minutes since midnight: `i.t.minutes >= 22*60 + 30` is 22:30 or later. |
+| `time`, `date` | `"22:14"`, `"2026-12-15"` |
+| `weekday`, `weekend` | 1 (Monday) to 7 (Sunday); `true` on Saturday and Sunday. |
+| `sunrise`, `sunset` | Minutes since midnight, today, local time. Only with `[home]` in `smarthome.toml`. |
+| `sun_up` | `true` between sunrise and sunset. Only with `[home]`. |
+
+- Rules with `clock()` are worked out every minute, so a time window opens and
+  closes on its own.
+- With midnight sun, sunrise is 0 and sunset 1440. In polar night both are 720
+  and `sun_up` is `false`.
+
+```toml
+[home]
+latitude = 59.91
+longitude = 10.75
+```
+
+## What smarthomed is doing
+
+`app_state()` is an input with what smarthomed is doing, as text:
+
+| Value | When |
+|---|---|
+| `"start"` | smarthomed has just started: until every source has connected, at most 30 s. |
+| `"reload"` | This file has just been saved: one pass of its rules and triggers. |
+| `"running"` | The rest of the time. |
+| `"stopping"` | smarthomed is stopping: a last pass. Its commands get a second to go out. |
+
+```rust
+trigger("Startup", #{
+    inputs: #{ s: app_state() },
+    when:   |i| i.s == "start",
+    notify: "smarthomed started",
+});
+
+rule("Basement hall light", #{
+    inputs: #{ s: app_state(), m: value("Basement hall/Motion", "occupancy") },
+    // On at a start or reload; then off after the delay if nobody is there.
+    when:   |i| i.s == "start" || i.s == "reload" || i.m,
+    delay_off: minutes(10),
+    control: [ device("Basement hall/Light", "relay/0", "on", "off") ],
+});
+```
+
+- A trigger fires when the value changes, also on its first value.
+- At a start, device values are the ones from the history until the devices
+  report again.
+- Compare with the values you need (`i.s == "start"`): more values may be
+  added later.
+
+## Controlling devices
+
+Rules and triggers can send commands to devices.
+
+```rust
+rule("Hall light", #{
+    inputs:    #{ m: value("Hallway/Motion", "occupancy") },
+    when:      |i| i.m,
+    delay_off: minutes(2),
+    // The lamp follows the rule: ON when it turns on, OFF when it turns off.
+    control:   [ device("Hallway/Lamp", "state", "ON", "OFF") ],
+    // Sent once when it turns on (send_when_off: when it turns off).
+    send_when_on: [ command("Hallway/Lamp", "brightness", |i| 200) ],
+});
+
+trigger("Fan button", #{
+    inputs: #{ b: value("Kitchen/Button", "action") },
+    when:   |i, old| i.b == "single",
+    send:   [ command("Kitchen/Fan", "state", "TOGGLE"),
+              publish("shellies/plug/relay/0/command", "on") ],
+});
+```
+
+| Field | Takes | |
+|---|---|---|
+| `control` (rules) | `[ device(…) ]` | The device follows the rule: the on value when it turns on, the off value when it turns off. |
+| `send_when_on`, `send_when_off` (rules) | `[ command(…), publish(…) ]` | Sent once when the rule turns on or off. |
+| `send` (triggers) | `[ command(…), publish(…) ]` | Sent each time the trigger fires. |
+| `resend` (rules) | `true` | At a start and a reload, the rule sends its commands for its current state again, even though it didn't change. |
+
+| Helper | |
+|---|---|
+| `device(dev, key, on, off)` | One value. Leave out `off` to send only when it turns on. |
+| `device(dev, #{…}, #{…})` | Several values together, e.g. `device("Bathroom/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })`. The mapper makes one message of them, so the light goes straight to its brightness. |
+| `command(dev, key, value)` | Sets one value. `value` may be a function of the inputs: `\|i\| i.level * 2`. |
+| `command(dev, values)` | Sets several values together, from a map or a function giving one. |
+| `publish(topic, payload)` | Any MQTT message (not retained), for devices no mapper knows. A map payload is sent as JSON. |
+
+- **Mappers:** `device()` and `command()` go through the device's
+  [mapper](mappers.md), which makes the MQTT message. The device must have
+  been seen. A key that can't be set, or a device no mapper is for, is
+  refused with an error.
+- **When:** commands go out only when a rule turns on or off, or a trigger
+  fires (and with `resend`). A device switched by hand afterwards is left
+  alone.
+- **On the Automations screen** the diagram shows what the rule wants next to
+  the device's value: green when they agree, yellow with `(now …)` when they
+  don't.
+- **Logged:** each command is logged as debug, e.g.
+  "Hall light sent Hallway/Lamp state = ON". One that can't be sent is logged
+  as an error.
+- **Values from functions** show as the last value sent, e.g.
+  `Hallway/Lamp brightness = 200 (when on, from the script, sent 21:04)`,
+  until then "not sent yet". They are kept across a reload while the rule
+  keeps the same commands, not across a restart. In the web frontend, hover
+  over the value to see the function.
+- **Pausing:** `p` on the Automations screen pauses all automations. They are
+  still worked out and logged, but nothing is sent ("paused, didn't send …").
+  `p` again resumes. The pause lasts until the daemon restarts.
+- **By hand:** `c` on My devices sets a device's values through its mapper,
+  also while paused.
+
+## Names and files
+
+- **Names belong to their file.** Rule and trigger names only have to be
+  unique within a file, ignoring case. Several files can each have a `Light`.
+  A rule and a trigger can't have the same name.
+- **In the log** a rule or trigger is named with its file, without `.rhai`:
+  `porch/Light turned on`.
+- **References:** `rule_state("Light")` and `restart: ["Light"]` mean the rule
+  of that name in the same file. Failing that, the one rule of that name in
+  another file. If several other files have one, write which:
+  `rule_state("bathroom/Light")`.
+- **Files that don't fit** with the others are left out and reported: a global
+  name another file already has, a reference to something that isn't there or
+  means rules in several files, or rules of several files using each other in
+  a loop. Files that were already running win over a new one.
+- **Limits:** scripts are limited in how much work they may do, so a loop that
+  never ends is stopped with an error.

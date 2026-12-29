@@ -1,0 +1,278 @@
+# Devices
+
+- [Sources](#sources)
+- [Recognition](#recognition)
+- [Device models](#device-models)
+- [My devices and locations](#my-devices-and-locations)
+- [Monitors](#monitors)
+- [Battery profiles](#battery-profiles)
+
+## Sources
+
+Device data comes from the `[[source]]` entries in `smarthome.toml`. A source
+turns what it receives into neutral updates, "device X reported these values",
+and carries commands back. The rest of the program doesn't know where the data
+came from.
+
+- Each source has a `type`. Today there is one: `mqtt`.
+- Several sources can run at once, e.g. two brokers. Give them different
+  `name`s.
+- The status line shows each source's connection.
+- Adding a source type: [Development](development.md#adding-a-source-type).
+
+```toml
+[[source]]
+type = "mqtt"
+host = "192.168.1.10"
+username = "user"        # optional
+password = "secret"
+
+[[source]]
+type = "mqtt"
+name = "garage"
+host = "192.168.1.20"
+```
+
+All settings are in `smarthome.example.toml`.
+
+### MQTT
+
+A device has a **source** (the connection it comes over) and a **protocol**
+(how its messages are laid out). An MQTT source hands each message to its
+**detectors**, one per protocol, in this order. The first that claims the topic
+handles it.
+
+| Protocol | Topics | Device ID |
+|---|---|---|
+| `zigbee2mqtt` | `zigbee2mqtt/bridge/devices`, `zigbee2mqtt/<name>[/availability]` | `z2m:<name>` |
+| `tasmota` | `tasmota/discovery/<mac>/config`, `tele/<t>/...`, `stat/<t>/...` | `tasmota:<t>` |
+| `shelly` | Gen1 `shellies/<model>-<id>/...`; Gen2+ `<model>-<12 hex>/...` | `shelly:<model>-<id>` |
+| `plain` | anything else: the first two topic levels, e.g. `home/sensor1/temp` | `plain:home/sensor1` |
+
+- **Choosing detectors:** all are on by default. To use only some, list them:
+  `detectors = ["zigbee2mqtt", "shelly", "plain"]` (`generic` also means
+  `plain`). The order stays the one above. Without `shelly`, Shelly topics
+  become plain devices.
+- **Values:** JSON payloads are flattened (`ENERGY.Power`, `POWER[0]`). Plain
+  payloads are stored under the rest of the topic (`relay/0 = on`).
+- **Commands** on the broker (`zigbee2mqtt/<name>/set`, `cmnd/...`, a Shelly's
+  `.../command`) are not values and are ignored.
+- The source and protocol are saved with each device and shown in its details.
+
+### Shelly
+
+A Shelly is `shelly:<model>-<id>`, from the device's own ID. Changing its topic
+prefix keeps it the same device: name, location, history. The model
+(`shellydimmer2`, `shellydimmerg3`) finds it in the catalog.
+`<prefix>/online` sets it online or offline.
+
+- **Gen1** devices publish under `shellies/<model>-<id>/`. Values are keyed by
+  the rest of the topic: `relay/0 = on`, `light/0/power`. On connecting the
+  daemon sends `announce` to `shellies/command`; the answers on
+  `shellies/announce` add the product code (`SHDM-2`), IP address, MAC and
+  firmware to the details.
+- **Gen2 and later** (Plus, Pro, Gen3) publish under a topic prefix that can be
+  anything. The daemon learns which device a prefix belongs to:
+  - from `src` in the device's notifications on `<prefix>/events/rpc`;
+  - by asking: an unknown `<x>/online` is held back up to 3 seconds while
+    `Shelly.GetDeviceInfo` is sent to `<x>/rpc`. If a Shelly answers, `<x>` is
+    its prefix; otherwise the message goes to the next detector. The answer
+    also gives the product code, generation, firmware, MAC and prefix.
+- **Gen2+ values** are named `<component>.<field>`: `light:0.output`,
+  `light:0.brightness`, `wifi.rssi`. They come from `status/<component>` and
+  from the notifications on `events/rpc`. A button press becomes
+  `input:0.event = single_push`. RPC traffic, `<prefix>/command/...` and the
+  debug log are not values.
+
+## Recognition
+
+Each device gets a type (light, dimmer, switch, plug, fan, motion, climate,
+contact, remote, repeater) from its vendor and model, tried in this order:
+
+1. **Catalog:** the built-in list in `src/catalog.toml`, plus your own
+   `catalog.toml` next to the config. Yours win.
+2. **Description:** keywords in the Zigbee2MQTT description or model name:
+   "Motion sensor", "bulb", "plug".
+3. **Values:** what the device reports: `occupancy`, `contact`, `action`.
+
+Vendor and model come from Zigbee2MQTT's device list, Tasmota's discovery
+message, and the Shelly's device ID.
+
+## Device models
+
+A catalog entry can describe a device's values: which keys it has and their
+types. The details then show each value typed, with its unit, and flag values
+that don't fit (wrong type, out of range, unknown list value).
+
+```toml
+# catalog.toml, next to smarthome.toml
+[[device]]
+vendor = "Aqara"          # optional: omit to match the model from any vendor
+model = "MCCGQ11LM"
+kind = "contact"
+name = "Aqara door & window sensor"
+
+[[device.value]]
+key = "contact"           # as shown in the app: ENERGY.Power, relay/0, ...
+type = "bool"             # bool | number | enum | text
+description = "false = open, true = closed"
+
+[[device.value]]
+key = "battery"
+type = "number"
+unit = "%"                # number only: unit, min, max
+min = 0
+max = 100
+
+[[device.value]]
+key = "state"
+type = "bool"
+true_value = "ON"         # bool only: what the device sends (default: on/off, true/false, 1/0)
+false_value = "OFF"
+access = "readwrite"      # read (default) | write | readwrite
+
+[[device.value]]
+key = "action"
+type = "enum"
+values = ["single", "double", "hold"]   # enum only
+```
+
+- `history = false` on a value keeps it out of the history. The built-in
+  catalog does this for noisy values such as `linkquality`.
+- `access = "readwrite"` marks a value that can be set.
+- The compact form `value = [ { key = "battery", type = "number", unit = "%" }, … ]`
+  works too; the built-in catalog uses it.
+- Mistakes (a `unit` on a bool, an enum without `values`, a key listed twice)
+  are reported at startup, naming the device and value.
+- Values not reported yet show as `—`.
+
+**Values that aren't in the model** are listed under "not in model", with the
+model that lacks them ("2 values · Aqara RTCGQ11LM") and a guessed type
+(`number?`, `bool?`, `text?`). They aren't recorded.
+
+`M` on My devices adds them:
+
+- It appends an entry for that vendor and model to your `catalog.toml`, with
+  the model's values plus the missing ones, typed by the guess and marked
+  `# guessed`.
+- They come in with `history = false`; remove it to record one. A new entry
+  for a device that had no model records everything, as before.
+- Being later in the file, the entry wins and applies at once to every device
+  of that model. Refine it by hand: a unit, a range, `values`, `access`.
+- `availability` is left out, and so are values that have only been `null`.
+
+## My devices and locations
+
+You choose which discovered devices to use. They get a name and a location.
+
+- **Names:** several devices can have the same name, but not two in the same
+  location (ignoring case).
+- **Locations** are your rooms and areas. Each has a number (`id`); devices
+  refer to it, so renaming a location changes only the location.
+- **Removing** a device puts it back among the available ones. Its history is
+  kept; its monitors are removed.
+- **Saved** in `devices.toml`, with the vendor and model each device last
+  reported:
+
+```toml
+[[location]]
+id = 1
+name = "Kitchen"
+
+[[device]]
+id = "z2m:0x00158d0003554f2b"
+name = "0x00158d0003554f2b"
+protocol = "zigbee2mqtt"
+source = "mqtt"
+friendly_name = "Motion"
+location = 1
+```
+
+The daemon checks the file at start. Unknown fields, duplicate location IDs, or
+a device in a location that doesn't exist stop it with an error. A location
+added by hand needs a unique `id`.
+
+## Monitors
+
+A monitor watches a value of a device and notifies you. Monitors are off unless
+`smarthome.toml` has:
+
+```toml
+[monitors]
+enabled = true
+```
+
+When off, nothing is checked and `battery_profiles.rhai` isn't read. Monitors
+you set up are kept in `devices.toml` (`[[monitor]]`) for when they're turned
+on again.
+
+**Types:**
+
+| Type | |
+|---|---|
+| battery | The value (e.g. `battery` or `voltage`) becomes a level in % through a [battery profile](#battery-profiles). Notifies below a level. |
+| generic | Any value. A number notifies below or above a threshold, or when it is a value. Other values notify when they are a value: a door that is open, a mode that is `away`. |
+
+**Settings:**
+
+| Setting | |
+|---|---|
+| Threshold | The level or value to notify at. Empty is off. |
+| Level | The notification's level: error, warn (default) or info. |
+| Margin | How far back past the threshold the value must go before the notification ends, so a value hovering around it doesn't notify over and over. Default 5 % for batteries, 0 for others. |
+| Silent | Notify when the device hasn't reported anything for this long, e.g. `24h`, at its own level. Works with or without a threshold. |
+| Text | Instead of the usual text. `{value}` is replaced by the value (the level for batteries). |
+
+- **Notifying:** once, when the condition starts to hold. A dismissed one
+  stays away while it holds. When it stops holding (past the margin), the
+  notification is marked as ended; the next time notifies again.
+- **Silent** counts any message from the device with values, not only the
+  monitor's value. Availability messages, descriptions and retained messages
+  don't count. After a restart the time counts from the start until the device
+  reports, so at worst it notifies one period late.
+- **Suggestions** when adding: voltage before %, since a measured voltage is
+  more reliable (some sensors stay at 100 %). The profile other monitors of
+  the same model use, else one matching the value's range or unit.
+- One monitor per value of a device.
+- Notifications come from "Battery monitor" or "Monitor".
+
+Setting them up: [TUI](tui.md#monitors), [web](web.md#monitors).
+
+## Battery profiles
+
+A profile turns a battery value into a level in %. Profiles are in
+`battery_profiles.rhai` next to the config, a [Rhai](https://rhai.rs) script.
+The daemon creates it with common profiles (percent, coin cells, AA/AAA,
+Li-ion) on the first run, and picks up changes while it runs.
+
+```rust
+profile("Alkaline (mV)", #{
+    unit: "mV",                    // optional: suggests it for values in mV
+    description: "2×AA",           // optional: shown in the list
+    empty: 2000,                   // the value at 0 %
+    full: 3000,                    // the value at 100 %
+});
+
+// Coin cells stay near 3 V most of their life, then drop quickly.
+profile("CR2032 (mV)", #{
+    unit: "mV",
+    empty: 2500,                   // optional with `percent`: shown, and
+    full: 3000,                    // used to suggest the profile
+    percent: |mv| curve(mv, [[2500, 0], [2800, 25], [2900, 60], [3000, 100]]),
+});
+```
+
+| Helper | |
+|---|---|
+| `linear(value, empty, full)` | A straight line |
+| `curve(value, [[value, %], …])` | Straight lines between the points |
+
+- A profile needs `empty` and `full`, or `percent` (any Rhai code, also your
+  own `fn` functions). `empty` must be below `full`.
+- Levels are kept within 0–100 %.
+- Names must be unique, ignoring case. A monitor refers to its profile by
+  name, so a change applies to every monitor using it.
+- A file with a mistake is shown with the line, and the last good profiles
+  stay in use. A `percent` function that fails shows its error on the monitor.
+- A monitor whose profile was removed shows "no profile" until you choose
+  another.
