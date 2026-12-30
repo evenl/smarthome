@@ -1,7 +1,7 @@
 //! Data sources: where device data comes from.
 //!
-//! A source connects to something (an MQTT broker today; a REST API or other
-//! systems later), and turns what it receives into [`NodeUpdate`]s: "this
+//! A source connects to something (an MQTT broker, MET Norway's forecast
+//! API; other systems later), and turns what it receives into [`NodeUpdate`]s: "this
 //! device reported these values". The hub doesn't know what kind of source an
 //! update came from.
 //!
@@ -16,6 +16,7 @@
 //! Node IDs must be unique across sources, so give them a prefix of their own
 //! (like `z2m:` or `tasmota:`).
 
+pub mod metno;
 pub mod mqtt;
 
 use serde::Deserialize;
@@ -29,6 +30,8 @@ use crate::protocol::ConnStatus;
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SourceConfig {
     Mqtt(mqtt::MqttConfig),
+    /// Weather forecasts from MET Norway.
+    Metno(metno::MetnoConfig),
 }
 
 /// What a source reports to the hub.
@@ -123,6 +126,7 @@ pub trait Source: Send {
 pub fn build(config: &SourceConfig) -> Box<dyn Source> {
     match config {
         SourceConfig::Mqtt(cfg) => Box::new(mqtt::MqttSource::new(cfg.clone())),
+        SourceConfig::Metno(cfg) => Box::new(metno::MetnoSource::new(cfg.clone())),
     }
 }
 
@@ -131,18 +135,21 @@ impl SourceConfig {
     pub fn kind(&self) -> &'static str {
         match self {
             SourceConfig::Mqtt(_) => "mqtt",
+            SourceConfig::Metno(_) => "metno",
         }
     }
 
     pub fn name(&self) -> Option<&str> {
         match self {
             SourceConfig::Mqtt(c) => c.name.as_deref(),
+            SourceConfig::Metno(c) => c.name.as_deref(),
         }
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
             SourceConfig::Mqtt(c) => c.validate(),
+            SourceConfig::Metno(c) => c.validate(),
         }
     }
 }

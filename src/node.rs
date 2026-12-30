@@ -20,6 +20,8 @@ pub enum Protocol {
     Shelly,
     /// Any other topics: the device is the first two topic levels.
     Plain,
+    /// A weather forecast from MET Norway.
+    Metno,
 }
 
 impl Protocol {
@@ -30,6 +32,7 @@ impl Protocol {
             Protocol::Tasmota => "tasmota",
             Protocol::Shelly => "shelly",
             Protocol::Plain => "plain",
+            Protocol::Metno => "metno",
         }
     }
 
@@ -40,6 +43,7 @@ impl Protocol {
             Protocol::Tasmota => "tasmota",
             Protocol::Shelly => "shelly",
             Protocol::Plain => "plain",
+            Protocol::Metno => "metno",
         }
     }
 }

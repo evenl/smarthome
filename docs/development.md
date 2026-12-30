@@ -10,7 +10,7 @@ cargo run --example harvest_dump -- 10   # headless: listen 10 s, print all devi
 | Part | Files |
 |---|---|
 | The core (no UI) | `hub.rs` (devices, My devices, automations, history queries), `payload.rs`, `catalog.rs`, `model.rs`, `store.rs` (`devices.toml`), `monitor.rs`, `battery.rs` (battery profiles), `automation.rs` (automation scripts), `mapper.rs` (mapper scripts) |
-| Sources | `source/`, with `source/mqtt/` and its detectors in `source/mqtt/detect/` |
+| Sources | `source/`, with `source/mqtt/` and its detectors in `source/mqtt/detect/`, and the weather forecast in `source/metno.rs` |
 | History | `history/`: the shared part in `mod.rs`, backends in `sqlite.rs` and `memory.rs` |
 | The daemon | `daemon.rs` runs the hub and serves the frontends |
 | The protocol | `protocol.rs` the messages, `client.rs` the frontend's side |
@@ -39,7 +39,7 @@ A source turns what it receives into neutral updates, "device X reported these
 values", and carries commands back. To add one, e.g. polling a web API:
 
 1. Implement the `Source` trait in a new module in `src/source/` (see
-   `src/source/mqtt/`). Its task reports its connection status and a list of
+   `src/source/mqtt/`, or `src/source/metno.rs` for polling a web API). Its task reports its connection status and a list of
    `NodeUpdate`s for each message or poll. `payload::parse` turns JSON into
    key/value pairs.
 2. Add a variant to `SourceConfig` in `src/source/mod.rs`, with its settings.

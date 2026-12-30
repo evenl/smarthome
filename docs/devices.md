@@ -14,7 +14,8 @@ turns what it receives into neutral updates, "device X reported these values",
 and carries commands back. The rest of the program doesn't know where the data
 came from.
 
-- Each source has a `type`. Today there is one: `mqtt`.
+- Each source has a `type`: `mqtt` (a broker) or `metno` (a weather
+  forecast).
 - Several sources can run at once, e.g. two brokers. Give them different
   `name`s.
 - The status line shows each source's connection.
@@ -83,6 +84,62 @@ prefix keeps it the same device: name, location, history. The model
   from the notifications on `events/rpc`. A button press becomes
   `input:0.event = single_push`. RPC traffic, `<prefix>/command/...` and the
   debug log are not values.
+
+### Weather forecast
+
+A `metno` source fetches the weather forecast for a place from MET Norway, the
+forecast behind yr.no. The place becomes a device, `metno:<name>`, of kind
+`weather`. Add it to My devices like any other device, and use its values in
+history, monitors, automations and rooms.
+
+```toml
+[[source]]
+type = "metno"
+name = "weather"               # the device: metno:weather (default "metno")
+contact = "you@example.com"    # required: an email address or a website
+# latitude = 59.91             # default: from [home]
+# longitude = 10.75
+# altitude = 120               # metres above the sea; a better temperature
+```
+
+- **`contact` is required.** MET Norway asks every program to say who runs
+  it, and refuses (403) or blocks generic ones. It goes in the User-Agent:
+  `smarthome/0.1 you@example.com`.
+- **How often:** the forecast is fetched when MET Norway says it may have
+  changed (its `Expires`), at most every 30 minutes, a few random minutes off
+  the hour. An unchanged forecast isn't sent again (`If-Modified-Since`).
+  Between fetches, "now" moves on with the hour from the stored forecast.
+- **Refusals:** after a 403 (refused) the source waits 6 hours, after a 429
+  (too many requests) an hour. The status line shows why.
+- **Credit:** the data is MET Norway's, licensed CC BY 4.0. The device's
+  details say "Data from MET Norway (CC BY 4.0)", with the licence's address.
+
+| Value | Unit | |
+|---|---|---|
+| `air_temperature` | °C | now |
+| `relative_humidity` | % | now |
+| `wind_speed`, `wind_speed_of_gust` | m/s | now |
+| `wind_from_direction` | ° | where the wind comes from: 0 north, 90 east |
+| `air_pressure_at_sea_level` | hPa | now |
+| `cloud_area_fraction` | % | cloud cover now |
+| `symbol_code` | | the weather symbol, e.g. `partlycloudy_day`, `lightrain` |
+| `precipitation` | mm | in the coming hour |
+| `next_6h.air_temperature_min`, `next_6h.air_temperature_max` | °C | the next 6 hours |
+| `next_6h.precipitation` | mm | the next 6 hours |
+| `+1h.…`, `+3h.…`, `+6h.…`, `+12h.…`, `+24h.…` | | `air_temperature`, `wind_speed`, `symbol_code` and `precipitation` that many hours ahead |
+
+- Only the values of now are recorded in the history; the forecast ahead
+  changes every hour.
+- Far ahead the forecast has 6-hour steps, so `+24h.…` may be a little later
+  than 24 hours, and has no `precipitation` there.
+
+```rust
+// Close the awning when gusts are on their way.
+rule("Windy", #{
+    inputs: #{ gust: value("metno:weather", "+3h.wind_speed") },
+    when: |i| i.gust > 10,
+});
+```
 
 ## Recognition
 

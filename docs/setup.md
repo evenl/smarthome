@@ -32,11 +32,11 @@ setting with its default.
 
 | Section | | More |
 |---|---|---|
-| `[[source]]` | A data source, one entry each. Today: `type = "mqtt"`. | [Devices](devices.md#sources) |
+| `[[source]]` | A data source, one entry each: `type = "mqtt"` or `"metno"` (weather). | [Devices](devices.md#sources) |
 | `[history]` | Where value changes are stored, and for how long. | [History](history.md#settings) |
 | `[daemon]` | `socket`: where frontends connect (default `smarthome.sock`). | |
 | `[monitors]` | `enabled = true` turns monitors on (off by default). | [Devices](devices.md#monitors) |
-| `[home]` | `latitude` and `longitude`, for sunrise and sunset in automations. | [Automations](automations.md#time-of-day) |
+| `[home]` | `latitude` and `longitude`, for sunrise and sunset in automations, and the weather forecast. | [Automations](automations.md#time-of-day) |
 | `[web]` | `listen` and `password_hash` for the web frontend. | [below](#the-web-frontend) |
 | `[log]` | The notification log file and levels. | [Notifications](notifications.md#the-log-file) |
 

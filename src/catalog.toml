@@ -542,3 +542,46 @@ value = [
   { key = "LWT", type = "enum", values = ["Online", "Offline"] },
   { key = "Wifi.RSSI", type = "number", unit = "%", min = 0, max = 100 },
 ]
+
+
+# ----- MET Norway (the weather source) -----
+
+[[device]]
+vendor = "MET Norway"
+model = "Locationforecast 2.0"
+kind = "weather"
+name = "Weather forecast (MET Norway)"
+value = [
+  { key = "air_temperature", type = "number", unit = "°C", description = "Air temperature, now" },
+  { key = "relative_humidity", type = "number", unit = "%", description = "Relative humidity, now" },
+  { key = "wind_speed", type = "number", unit = "m/s", description = "Wind speed, now" },
+  { key = "wind_speed_of_gust", type = "number", unit = "m/s", description = "Wind gusts, now" },
+  { key = "wind_from_direction", type = "number", unit = "°", description = "Direction the wind comes from (0 north, 90 east), now" },
+  { key = "air_pressure_at_sea_level", type = "number", unit = "hPa", description = "Air pressure at sea level, now" },
+  { key = "cloud_area_fraction", type = "number", unit = "%", description = "Cloud cover, now" },
+  { key = "precipitation", type = "number", unit = "mm", description = "Precipitation in the next hour, now" },
+  { key = "symbol_code", type = "text", description = "Weather symbol now, e.g. partlycloudy_day" },
+  { key = "next_6h.air_temperature_min", history = false, type = "number", unit = "°C", description = "Lowest air temperature in the next 6 hours" },
+  { key = "next_6h.air_temperature_max", history = false, type = "number", unit = "°C", description = "Highest air temperature in the next 6 hours" },
+  { key = "next_6h.precipitation", history = false, type = "number", unit = "mm", description = "Precipitation in the next 6 hours" },
+  { key = "+1h.air_temperature", history = false, type = "number", unit = "°C", description = "Air temperature in 1 hours" },
+  { key = "+1h.wind_speed", history = false, type = "number", unit = "m/s", description = "Wind speed in 1 hours" },
+  { key = "+1h.symbol_code", history = false, type = "text", description = "Weather symbol in 1 hours" },
+  { key = "+1h.precipitation", history = false, type = "number", unit = "mm", description = "Precipitation in the hour 1 hours from now" },
+  { key = "+3h.air_temperature", history = false, type = "number", unit = "°C", description = "Air temperature in 3 hours" },
+  { key = "+3h.wind_speed", history = false, type = "number", unit = "m/s", description = "Wind speed in 3 hours" },
+  { key = "+3h.symbol_code", history = false, type = "text", description = "Weather symbol in 3 hours" },
+  { key = "+3h.precipitation", history = false, type = "number", unit = "mm", description = "Precipitation in the hour 3 hours from now" },
+  { key = "+6h.air_temperature", history = false, type = "number", unit = "°C", description = "Air temperature in 6 hours" },
+  { key = "+6h.wind_speed", history = false, type = "number", unit = "m/s", description = "Wind speed in 6 hours" },
+  { key = "+6h.symbol_code", history = false, type = "text", description = "Weather symbol in 6 hours" },
+  { key = "+6h.precipitation", history = false, type = "number", unit = "mm", description = "Precipitation in the hour 6 hours from now" },
+  { key = "+12h.air_temperature", history = false, type = "number", unit = "°C", description = "Air temperature in 12 hours" },
+  { key = "+12h.wind_speed", history = false, type = "number", unit = "m/s", description = "Wind speed in 12 hours" },
+  { key = "+12h.symbol_code", history = false, type = "text", description = "Weather symbol in 12 hours" },
+  { key = "+12h.precipitation", history = false, type = "number", unit = "mm", description = "Precipitation in the hour 12 hours from now" },
+  { key = "+24h.air_temperature", history = false, type = "number", unit = "°C", description = "Air temperature in 24 hours" },
+  { key = "+24h.wind_speed", history = false, type = "number", unit = "m/s", description = "Wind speed in 24 hours" },
+  { key = "+24h.symbol_code", history = false, type = "text", description = "Weather symbol in 24 hours" },
+  { key = "+24h.precipitation", history = false, type = "number", unit = "mm", description = "Precipitation in the hour 24 hours from now" },
+]

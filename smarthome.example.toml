@@ -1,7 +1,7 @@
 # Copy this file to smarthome.toml and edit it.
 
 # Data sources: where device data comes from. Add one [[source]] per broker
-# or system; the type says what kind it is (currently: mqtt).
+# or system; the type says what kind it is (mqtt or metno).
 [[source]]
 type = "mqtt"
 host = "192.168.1.10"
@@ -12,6 +12,15 @@ host = "192.168.1.10"
 # password = "secret"      # optional, requires username
 # zigbee2mqtt_base = "zigbee2mqtt"  # base topic used by Zigbee2MQTT
 # detectors = ["zigbee2mqtt", "tasmota", "shelly", "plain"]  # default: all
+
+# The weather forecast from MET Norway (yr.no's), as the device metno:<name>.
+# [[source]]
+# type = "metno"
+# name = "weather"           # default "metno"
+# contact = "you@example.com"  # required by MET Norway: an email or a website
+# latitude = 59.91           # default: from [home]
+# longitude = 10.75
+# altitude = 120             # metres; makes the temperature more accurate
 
 [history]
 # Value changes of My devices are stored here.

@@ -172,7 +172,13 @@ impl HistoryConfig {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let cfg: Config = toml::from_str(text)?;
+        let mut cfg: Config = toml::from_str(text)?;
+        let home = cfg.home.as_ref().map(|h| (h.latitude, h.longitude));
+        for source in &mut cfg.sources {
+            if let SourceConfig::Metno(c) = source {
+                c.default_place(home);
+            }
+        }
         if cfg.sources.is_empty() {
             bail!("no data source configured; add a [[source]] (see smarthome.example.toml)");
         }
@@ -252,6 +258,7 @@ mod tests {
     fn mqtt(cfg: &Config) -> &MqttConfig {
         match &cfg.sources()[0] {
             SourceConfig::Mqtt(m) => m,
+            other => panic!("not MQTT: {other:?}"),
         }
     }
 

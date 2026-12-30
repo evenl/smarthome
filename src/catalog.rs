@@ -32,6 +32,7 @@ pub enum DeviceKind {
     Contact,
     Remote,
     Repeater,
+    Weather,
     #[default]
     Unknown,
 }
@@ -58,6 +59,7 @@ impl DeviceKind {
             DeviceKind::Contact => "contact",
             DeviceKind::Remote => "remote",
             DeviceKind::Repeater => "repeater",
+            DeviceKind::Weather => "weather",
             DeviceKind::Unknown => "?",
         }
     }
@@ -76,6 +78,7 @@ impl fmt::Display for DeviceKind {
             DeviceKind::Contact => "Door / window sensor",
             DeviceKind::Remote => "Remote / button",
             DeviceKind::Repeater => "Repeater",
+            DeviceKind::Weather => "Weather forecast",
             DeviceKind::Unknown => "Unknown",
         })
     }
@@ -531,6 +534,23 @@ mod tests {
             (r.kind, r.by),
             (DeviceKind::Motion, Some(RecognizedBy::Properties))
         );
+    }
+
+    #[test]
+    fn the_weather_forecast_is_in_the_catalog() {
+        let c = Catalog::builtin();
+        let mut n = node(
+            Protocol::Metno,
+            "weather",
+            &[("vendor", "MET Norway"), ("model", "Locationforecast 2.0")],
+        );
+        c.update(&mut n);
+        assert_eq!(n.recognition.kind, DeviceKind::Weather);
+        // The weather now is recorded, the forecast ahead isn't.
+        assert!(n.recognition.records("air_temperature"));
+        assert!(n.recognition.records("symbol_code"));
+        assert!(!n.recognition.records("+3h.air_temperature"));
+        assert!(!n.recognition.records("next_6h.precipitation"));
     }
 
     #[test]

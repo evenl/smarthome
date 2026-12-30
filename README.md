@@ -18,8 +18,8 @@ their history, and automations that react to them.
 
 - **Sources** bring in data. A source is anything that can report device
   values and carry commands back: a message broker, a web API, a local bus. The
-  rest of the program doesn't know where data came from. Today there is one
-  source type, MQTT; adding others is described in
+  rest of the program doesn't know where data came from. Today there are two
+  source types, MQTT and a weather forecast; adding others is described in
   [Development](docs/development.md).
 - **Devices** are discovered from what the sources report and recognized by
   type: a light, a motion sensor, a plug. A device model gives each value a
