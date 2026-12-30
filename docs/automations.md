@@ -435,6 +435,8 @@ rule("Movie light", #{
 | `button(label, name)` | a button | press it. Rules and triggers read it with `button(name)`. |
 | `display(label, input)` | a device value (with its unit), a variable, a rule's on/off, the clock | — |
 | `display(label, #{ inputs }, \|i\| …)` | the text a function works out from its inputs | — |
+| `image(label, input)` | the image the input's value names, e.g. a weather symbol | — |
+| `image(label, #{ inputs }, \|i\| …)` | the image a function names from its inputs | — |
 
 **Room fields:** `widgets` (a list), `location` (the name of a location in My
 devices) and `description`. A room needs widgets or a location.
@@ -473,7 +475,8 @@ Options are a map after a widget's arguments:
 | `decimals` | displays of one input, selectors of a number, sliders | How many decimals a number shows, 0 to 6. Halves round up. |
 | `unit` | displays of one input, selectors of a number, sliders | Shown after a number, instead of the device model's unit. |
 | `labels` | toggles, displays of one input | What true and false show as: `["Open", "Closed"]`, true first. A toggle shows on/off without it. |
-| `warn`, `alert` | all but buttons | A function of the value giving `true` to show it in yellow (`warn`) or red (`alert`). `alert` is asked first. A display with a function gets its text. |
+| `text` | images | A function of the image's name giving the text the TUI shows, and the web page's tooltip: `\|name\| sky(name)`. Without it, the name. |
+| `warn`, `alert` | all but buttons | A function of the value giving `true` to show it in yellow (`warn`) or red (`alert`). `alert` is asked first. A display with a function gets its text, an image with a function its name. |
 
 An option a widget doesn't take, or a wrong value, is refused when the file
 loads, naming the options it does take.
@@ -490,6 +493,33 @@ loads, naming the options it does take.
 - **A display** with a function shows "—" until all its inputs have a value.
   Numbers arrive as decimals; write `${i.n.to_int()}` for a whole number.
 - **Room names** are shared by all files, ignoring case.
+
+### Images
+
+An image widget shows a file from the `images/` folder next to
+`smarthome.toml`. The value, or the function's text, is its name: a file
+name, or a folder and a file name (`weather/fair_day`). Without an extension
+`.svg` is tried, then `.png`; `.jpg`, `.gif` and `.webp` work when written.
+
+```rust
+// images/weather/ holds MET Norway's weather icons, named as the symbol codes.
+image("Sky", #{ s: value("Weather", "symbol_code") }, |i| `weather/${i.s}`,
+      #{ size: "large", text: |name| name.split("/")[1] }),
+```
+
+- **MET Norway's weather icons** are named after the `symbol_code` values,
+  so they fit the [weather forecast](devices.md#weather-forecast). They're
+  in the `weather/svg` and `weather/png` folders of
+  `github.com/metno/weathericons`, under the MIT licence. Copy them into
+  `images/weather/`.
+- **On the web page** the image fills the tile: 64 pixels, 32 with `size:
+  "small"` and 128 with `"large"`. `warn` and `alert` put a yellow or red
+  frame around it.
+- **In the TUI** a terminal can't show it: its `text`, or else its name.
+- **A missing file** shows the name crossed out and why. It's logged once
+  as a warning, and again if it comes back after being fixed.
+- **Names** use letters, digits, `_`, `-` and `.`, with at most one folder.
+  Only files in `images/` can be shown, and only after logging in.
 - **Mistakes** are refused when the file is loaded, like other mistakes: a
   toggle on a variable that isn't true/false, a selector on a text or a
   number without a step, a slider on a number without `min` and `max`, an

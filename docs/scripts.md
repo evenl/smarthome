@@ -148,6 +148,8 @@ room("Living room", #{
 | `button(label, name)` | a button; read it with the input `button(name)` |
 | `display(label, input)` | shows an input's value: `value(…)`, `variable(…)`, `rule_state(…)`, `clock()`, … |
 | `display(label, #{ inputs }, \|i\| …)` | shows the text a function works out |
+| `image(label, input)` | shows the file in `images/` the value names (`.svg`, else `.png`, added) |
+| `image(label, #{ inputs }, \|i\| …)` | shows the file a function names, e.g. `` `weather/${i.s}` `` |
 
 Layout: `section(title, [ … ])` is a heading with its widgets; `row([ … ])`
 puts widgets side by side.
@@ -161,6 +163,7 @@ Options, as a map after a widget's arguments, e.g.
 | `decimals` | `0`…`6` | displays of one input, number selectors, sliders |
 | `unit` | `"°C"` | displays of one input, number selectors, sliders |
 | `labels` | `["Open", "Closed"]` (true first) | toggles, displays of one input |
+| `text` | `\|name\| sky(name)` | images: the TUI's text and the tooltip |
 | `warn`, `alert` | `\|v\| v > 60` | all but buttons: yellow / red |
 
 Room names are shared by all files; a room needs widgets or a location.

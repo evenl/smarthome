@@ -287,3 +287,9 @@ svg.graph .area { touch-action: none; }
 .slider input[type=range] { flex: 1; min-width: 140px; accent-color: #2f6fb0; }
 .widget.warning input[type=range] { accent-color: var(--yellow); }
 .widget.alert input[type=range] { accent-color: var(--red); }
+.widget img.picture { display: block; width: 64px; max-width: 100%; height: auto; aspect-ratio: 1; object-fit: contain; }
+.widget.size-small img.picture { width: 32px; }
+.widget.size-large img.picture { width: 128px; }
+.widget.warning img.picture { outline: 2px solid var(--yellow); outline-offset: 2px; border-radius: 4px; }
+.widget.alert img.picture { outline: 2px solid var(--red); outline-offset: 2px; border-radius: 4px; }
+.widget .missing { display: flex; flex-direction: column; gap: 4px; }

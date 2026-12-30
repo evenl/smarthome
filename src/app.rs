@@ -1853,7 +1853,7 @@ impl App {
                     Pending::Notice,
                 );
             }
-            WidgetKind::Display { .. } => {
+            WidgetKind::Display { .. } | WidgetKind::Image { .. } => {
                 self.notice = Some(format!("{} only shows a value", widget.label));
             }
             WidgetKind::Slider { .. } => {

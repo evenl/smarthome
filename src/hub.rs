@@ -19,6 +19,7 @@ use crate::battery::{self, ProfileSet};
 use crate::catalog::Catalog;
 use crate::config::LogConfig;
 use crate::history::{self, History};
+use crate::images;
 use crate::log::{Level, LogFile};
 use crate::mapper::{self, DeviceView, MapperFile, MapperRef, MapperSet};
 use crate::model::ValueSpec;
@@ -317,6 +318,11 @@ pub struct Hub {
     mapper_errors: Vec<String>,
     /// The values of each device that can be set, as last sent.
     controls: BTreeMap<String, Vec<ValueSpec>>,
+    /// Where the rooms' images are (`images/`)...
+    images_dir: Option<PathBuf>,
+    /// ...and the image mistakes logged ("room: widget: error"), each once
+    /// while it lasts.
+    image_errors: BTreeSet<String>,
     /// The automations folder...
     automations_dir: Option<PathBuf>,
     /// ...and its files, by name.
@@ -394,6 +400,8 @@ impl Hub {
             mapper_files: BTreeMap::new(),
             mapper_errors: Vec::new(),
             controls: BTreeMap::new(),
+            images_dir: None,
+            image_errors: BTreeSet::new(),
             automations_dir: None,
             automation_files: BTreeMap::new(),
             variables: Vec::new(),
@@ -1071,6 +1079,11 @@ impl Hub {
     }
 
     /// Where home is, for sunrise and sunset in `clock()`.
+    /// Where the rooms' images are.
+    pub fn use_images(&mut self, dir: PathBuf) {
+        self.images_dir = Some(dir);
+    }
+
     pub fn use_home(&mut self, home: Option<(f64, f64)>) {
         self.home = home;
         self.rule_set.set_home(home);
@@ -1643,6 +1656,59 @@ impl Hub {
                 }
             }
             WidgetKind::Button { .. } => WidgetState::default(),
+            WidgetKind::Image { inputs, script } => {
+                let mut values = Vec::new();
+                for input in inputs {
+                    match self.input_value(&input.source, &room.file, clock) {
+                        Ok(Some(v)) => values.push(v),
+                        Ok(None) => return WidgetState::default(),
+                        Err(e) => {
+                            return WidgetState {
+                                error: Some(e),
+                                ..Default::default()
+                            };
+                        }
+                    }
+                }
+                let (name, value) = if *script {
+                    match self.rule_set.display_text(r, w, &values) {
+                        Ok(text) => (text.clone(), Value::Text(text)),
+                        Err(e) => {
+                            return WidgetState {
+                                error: Some(e),
+                                ..Default::default()
+                            };
+                        }
+                    }
+                } else {
+                    let value = values.remove(0);
+                    let name = match &value {
+                        Value::Text(t) => t.clone(),
+                        other => other.to_string(),
+                    };
+                    (name, value)
+                };
+                let (text, text_error) = match self.rule_set.image_text(r, w, &name) {
+                    Some(Ok(text)) => (text, None),
+                    Some(Err(e)) => (name.clone(), Some(e)),
+                    None => (name.clone(), None),
+                };
+                let image = match &self.images_dir {
+                    Some(dir) => images::find(dir, &name),
+                    None => Err("there is no images folder".into()),
+                };
+                let (image, error) = match image {
+                    Ok(file) => (Some(file), text_error),
+                    Err(e) => (None, Some(e)),
+                };
+                WidgetState {
+                    value: Some(value),
+                    text: Some(text),
+                    image,
+                    error,
+                    ..Default::default()
+                }
+            }
             WidgetKind::Display { inputs, script } => {
                 let mut values = Vec::new();
                 for input in inputs {
@@ -1698,7 +1764,10 @@ impl Hub {
                 .map(|w| {
                     let mut state = self.widget_state(r, w, room, &clock);
                     let options = &room.widgets[w].options;
-                    if state.error.is_none() && (options.warn || options.alert) {
+                    // An image's alarm also shows without its file.
+                    let image = matches!(room.widgets[w].kind, WidgetKind::Image { .. })
+                        && state.value.is_some();
+                    if (state.error.is_none() || image) && (options.warn || options.alert) {
                         // A display's text when it has no value of its own.
                         let value = state
                             .value
@@ -1719,9 +1788,37 @@ impl Hub {
                 widgets,
             });
         }
+        self.log_image_errors(&states);
         if states != self.room_states {
             self.room_states = states;
             self.emit(Event::RoomStates(self.room_states.clone()));
+        }
+    }
+
+    /// Logs each image widget's mistake once, while it lasts.
+    fn log_image_errors(&mut self, states: &[RoomState]) {
+        let mut errors = BTreeSet::new();
+        for (room, state) in self.rule_set.rooms().iter().zip(states) {
+            for (widget, shown) in room.widgets.iter().zip(&state.widgets) {
+                if let (WidgetKind::Image { .. }, Some(e)) = (&widget.kind, &shown.error) {
+                    errors.insert((
+                        room.file.clone(),
+                        format!("room \"{}\": image \"{}\": {e}", room.name, widget.label),
+                    ));
+                }
+            }
+        }
+        let new: Vec<(String, String)> = errors
+            .iter()
+            .filter(|(file, e)| !self.image_errors.contains(&format!("{file}: {e}")))
+            .cloned()
+            .collect();
+        self.image_errors = errors
+            .iter()
+            .map(|(file, e)| format!("{file}: {e}"))
+            .collect();
+        for (file, e) in new {
+            self.log(Level::Warn, "Automations", format!("{file}: {e}"), false);
         }
     }
 
@@ -7107,5 +7204,64 @@ pub(crate) mod tests {
         );
         assert_eq!(state(&h, 0).alarm, Some(automation::Alarm::Alert));
         assert_eq!(state(&h, 1).text.as_deref(), Some("Lit"));
+    }
+
+    #[test]
+    fn image_widgets_name_files_of_the_images_folder() {
+        let dir = std::env::temp_dir().join(format!("smarthome-hub-images-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("weather")).unwrap();
+        std::fs::write(dir.join("weather/fair_day.svg"), "<svg/>").unwrap();
+        std::fs::write(dir.join("lamp_off.png"), "png").unwrap();
+        let mut h = lamp_hub();
+        h.use_images(dir.clone());
+        h.use_rules(
+            RuleSet::compile(
+                r#"
+                variable("sky", #{ initial: "fair_day" });
+                room("Hall", #{
+                    widgets: [
+                        image("Sky", #{ s: variable("sky") }, |i| `weather/${i.s}`,
+                              #{ text: |name| name.split("/")[1], alert: |v| v.contains("snow") }),
+                        image("Lamp", #{ s: value("Hall/Lamp", "state") }, |i| `lamp_${i.s.to_lower()}`),
+                        image("Plain", variable("sky")),
+                    ],
+                });
+                "#,
+            )
+            .unwrap(),
+        );
+        let state = |h: &Hub, n: usize| h.room_states()[0].widgets[n].clone();
+        assert_eq!(state(&h, 0).image.as_deref(), Some("weather/fair_day.svg"));
+        assert_eq!(state(&h, 0).text.as_deref(), Some("fair_day"));
+        assert_eq!(state(&h, 0).alarm, None);
+        assert_eq!(state(&h, 1).image.as_deref(), Some("lamp_off.png"));
+        assert_eq!(state(&h, 1).text.as_deref(), Some("lamp_off"));
+        // Not in the folder: its name, and why, logged once.
+        assert_eq!(state(&h, 2).image, None);
+        assert_eq!(state(&h, 2).text.as_deref(), Some("fair_day"));
+        assert_eq!(
+            state(&h, 2).error.as_deref(),
+            Some("there is no image images/fair_day.svg or .png")
+        );
+        let logged = |h: &Hub| {
+            h.notifications()
+                .iter()
+                .filter(|n| n.text.contains("image \"Plain\""))
+                .count()
+        };
+        assert_eq!(logged(&h), 1);
+        h.set_variable("test.rhai::sky", Value::Text("heavysnow".into()), false)
+            .unwrap();
+        assert_eq!(state(&h, 0).image, None);
+        assert_eq!(state(&h, 0).text.as_deref(), Some("heavysnow"));
+        assert_eq!(state(&h, 0).alarm, Some(automation::Alarm::Alert));
+        assert_eq!(logged(&h), 2, "a new mistake is logged again");
+        h.mqtt(
+            "zigbee2mqtt/hall_lamp",
+            br#"{"state":"ON","brightness":80}"#,
+        );
+        assert_eq!(logged(&h), 2, "not again while it lasts");
+        assert!(state(&h, 1).error.unwrap().contains("lamp_on.svg or .png"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -2716,13 +2716,24 @@ function setRoomVariable(v, value) {
 /** A widget's control or value, from what the daemon worked out. */
 function widgetBody(widget, shown) {
   const kind = widget.kind;
+  if (kind.Image) {
+    if (shown?.image) {
+      return h("img.picture", {
+        src: "/images/" + shown.image.split("/").map(encodeURIComponent).join("/"),
+        alt: shown.text ?? "", title: shown.text ?? "",
+      });
+    }
+    if (shown?.text !== undefined && shown?.text !== null) {
+      return h("span.missing", { title: shown.error ?? "" }, h("s", shown.text), shown.error ? h("span.bad.small", shown.error) : null);
+    }
+  }
   if (shown?.error) return h("span.bad.small", shown.error);
   if (kind.Button) {
     return h("button.primary.press", {
       onclick: () => send({ PressButton: { button: kind.Button.button } }),
     }, widget.label);
   }
-  if (kind.Display) {
+  if (kind.Display || kind.Image) {
     const text = shown?.text;
     return h("span.shown", { class: text === undefined || text === null ? "dim" : null }, text ?? "—");
   }

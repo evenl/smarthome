@@ -29,11 +29,23 @@ async fn server() -> (std::net::SocketAddr, daemon::Handle) {
     let (_tx, rx) = tokio::sync::mpsc::channel(1);
     let handle = daemon::start(hub, rx, vec![]);
     let hash = hash_password(PASSWORD).unwrap();
-    let web = Web::new(Daemon::InProcess(handle.clone()), &hash).unwrap();
+    let web = Web::new(Daemon::InProcess(handle.clone()), &hash)
+        .unwrap()
+        .with_images(test_images());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, web.service()).await });
     (addr, handle)
+}
+
+/// A folder of images for the tests: `weather/sun.svg`, and a secret next
+/// to the folder.
+fn test_images() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("smarthome-web-images-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("images/weather")).unwrap();
+    std::fs::write(dir.join("images/weather/sun.svg"), "<svg>sun</svg>").unwrap();
+    std::fs::write(dir.join("secret.toml"), "password = 1").unwrap();
+    dir.join("images")
 }
 
 /// A raw HTTP/1.1 request; returns the status line, headers and body.
@@ -215,5 +227,34 @@ where
                 return value;
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn images_are_served_from_their_folder_only() {
+    let (addr, _handle) = server().await;
+    let path = "/images/weather/sun.svg";
+    assert!(get(addr, path, None).await.starts_with("HTTP/1.1 401"));
+    let cookie = login(addr, PASSWORD).await.unwrap();
+    let r = get(addr, path, Some(&cookie)).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let lower = r.to_lowercase();
+    assert!(lower.contains("content-type: image/svg+xml"));
+    assert!(lower.contains("content-security-policy: default-src 'none'"));
+    assert!(lower.contains("sandbox"));
+    assert!(r.ends_with("<svg>sun</svg>"));
+    for bad in [
+        "/images/../secret.toml",
+        "/images/%2e%2e/secret.toml",
+        "/images/weather/%2e%2e/%2e%2e/secret.toml",
+        "/images/weather/moon.svg",
+        "/images/secret.toml",
+    ] {
+        let r = get(addr, bad, Some(&cookie)).await;
+        assert!(
+            r.starts_with("HTTP/1.1 404") || r.starts_with("HTTP/1.1 400"),
+            "{bad}: {r}"
+        );
+        assert!(!r.contains("password"), "{bad}");
     }
 }

@@ -681,6 +681,13 @@ pub enum WidgetKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         script: bool,
     },
+    /// Shows the image (in `images/`) named by its one input's value, or
+    /// (`script`) by the text a function works out from its inputs.
+    Image {
+        inputs: Vec<RuleInput>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        script: bool,
+    },
 }
 
 /// What a widget shows, worked out by the daemon.
@@ -689,9 +696,13 @@ pub struct WidgetState {
     /// Its value: the variable's, or the one input's of a display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Value>,
-    /// As shown: the value with its unit, or a display's text.
+    /// As shown: the value with its unit, or a display's text; an image's
+    /// name, or what its `text` function makes of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// An image's file in `images/`, e.g. `weather/fair_day.svg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// What its `warn` and `alert` functions say about the value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alarm: Option<Alarm>,
@@ -715,10 +726,12 @@ struct WidgetDecl {
     scripts: WidgetScripts,
 }
 
-/// A widget's functions: a display's text, and its warn and alert.
+/// A widget's functions: a display's text (an image's name), an image's
+/// `text`, and its warn and alert.
 #[derive(Clone, Default)]
 struct WidgetScripts {
     display: Option<FnPtr>,
+    text: Option<FnPtr>,
     warn: Option<FnPtr>,
     alert: Option<FnPtr>,
 }
@@ -760,6 +773,7 @@ impl WidgetDecl {
             WidgetKind::Display { .. } => {
                 allowed.extend(["decimals", "unit", "labels", "warn", "alert"])
             }
+            WidgetKind::Image { .. } => allowed.extend(["text", "warn", "alert"]),
         }
         let function = |field: &str, d: &Dynamic| {
             d.clone().try_cast::<FnPtr>().ok_or_else(|| {
@@ -829,6 +843,15 @@ impl WidgetDecl {
                         }
                     }
                 }
+                "text" => {
+                    self.scripts.text = Some(function(&field, &value).map_err(|_| {
+                        format!(
+                            "{what}: text should be a function of the image's name, \
+                             e.g. |name| sky(name), not {}",
+                            value.type_name()
+                        )
+                    })?);
+                }
                 "warn" => {
                     self.scripts.warn = Some(function(&field, &value)?);
                     self.options.warn = true;
@@ -850,6 +873,7 @@ impl WidgetDecl {
             WidgetKind::Slider { .. } => "slider",
             WidgetKind::Button { .. } => "button",
             WidgetKind::Display { .. } => "display",
+            WidgetKind::Image { .. } => "image",
         }
     }
 }
@@ -870,7 +894,7 @@ fn layout_items(what: &str, list: Array, rows: bool) -> Result<Vec<LayoutItem>, 
             }
         } else {
             return Err(format!(
-                "{what}: a widget should be toggle(...), selector(...), slider(...), button(...) or display(...), not {}",
+                "{what}: a widget should be toggle(...), selector(...), slider(...), button(...), display(...) or image(...), not {}",
                 d.type_name()
             ));
         }
@@ -1079,6 +1103,8 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(MAX_OPERATIONS);
     engine.set_max_call_levels(32);
+    // Rooms nest deeply: room, section, row, widget, options, function.
+    engine.set_max_expr_depths(256, 128);
     engine.set_max_string_size(10_000);
     engine.set_max_array_size(10_000);
     engine.set_max_map_size(1_000);
@@ -1244,6 +1270,27 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
         w.scripts.display = Some(f);
         Ok(w)
     };
+    let image = move |label: &str, input: InputSource| {
+        let mut w = display(label, input);
+        if let WidgetKind::Display { inputs, .. } = w.kind {
+            w.kind = WidgetKind::Image {
+                inputs,
+                script: false,
+            };
+        }
+        w
+    };
+    let image_fn = move |label: &str, inputs: Map, f: FnPtr| -> Result<WidgetDecl, String> {
+        let mut w =
+            display_fn(label, inputs, f).map_err(|e| e.replacen("display(", "image(", 1))?;
+        if let WidgetKind::Display { inputs, .. } = w.kind {
+            w.kind = WidgetKind::Image {
+                inputs,
+                script: true,
+            };
+        }
+        Ok(w)
+    };
     engine.register_fn(
         "toggle",
         move |l: &str, i: InputSource| -> Out<WidgetDecl> { Ok(toggle(l, i)?) },
@@ -1289,6 +1336,21 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
         "display",
         move |l: &str, i: Map, f: FnPtr, o: Map| -> Out<WidgetDecl> {
             Ok(display_fn(l, i, f)?.with(o)?)
+        },
+    );
+    engine.register_fn("image", move |l: &str, i: InputSource| image(l, i));
+    engine.register_fn(
+        "image",
+        move |l: &str, i: InputSource, o: Map| -> Out<WidgetDecl> { Ok(image(l, i).with(o)?) },
+    );
+    engine.register_fn(
+        "image",
+        move |l: &str, i: Map, f: FnPtr| -> Out<WidgetDecl> { Ok(image_fn(l, i, f)?) },
+    );
+    engine.register_fn(
+        "image",
+        move |l: &str, i: Map, f: FnPtr, o: Map| -> Out<WidgetDecl> {
+            Ok(image_fn(l, i, f)?.with(o)?)
         },
     );
     engine.register_fn("row", |widgets: Array| -> Out<LayoutDecl> {
@@ -2933,7 +2995,7 @@ impl RuleSet {
                         WidgetKind::Button { button } => {
                             *button = format!("{}::{button}", file.name);
                         }
-                        WidgetKind::Display { inputs, .. } => {
+                        WidgetKind::Display { inputs, .. } | WidgetKind::Image { inputs, .. } => {
                             for input in inputs {
                                 match &input.source {
                                     InputSource::Variable(name) => match resolve(name) {
@@ -3094,7 +3156,9 @@ impl RuleSet {
         let Some(script) = &file.rooms[r].scripts[widget].display else {
             return Err("it has no function".into());
         };
-        let WidgetKind::Display { inputs, .. } = &self.room_infos[room].widgets[widget].kind else {
+        let (WidgetKind::Display { inputs, .. } | WidgetKind::Image { inputs, .. }) =
+            &self.room_infos[room].widgets[widget].kind
+        else {
             return Err("it isn't a display".into());
         };
         let map: Map = inputs
@@ -3111,6 +3175,25 @@ impl RuleSet {
             .call::<Dynamic>(&file.engine, &file.ast, (map,))
             .map(|d| d.to_string())
             .map_err(|e| e.to_string())
+    }
+
+    /// What an image's `text` function makes of its name; `None` without
+    /// one.
+    pub fn image_text(
+        &self,
+        room: usize,
+        widget: usize,
+        name: &str,
+    ) -> Option<Result<String, String>> {
+        let (f, r) = self.rooms[room];
+        let file = &self.files[f];
+        let script = file.rooms[r].scripts[widget].text.as_ref()?;
+        Some(
+            script
+                .call::<Dynamic>(&file.engine, &file.ast, (Dynamic::from(name.to_string()),))
+                .map(|d| d.to_string())
+                .map_err(|e| format!("text: {e}")),
+        )
     }
 
     /// What the `alert` and `warn` functions of a widget say about its
@@ -4252,5 +4335,66 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown option \"labels\"")
         );
+    }
+
+    #[test]
+    fn images_take_a_name_and_their_options() {
+        let set = RuleSet::compile(
+            r#"
+            variable("sky", #{ initial: "cloudy" });
+            room("Out", #{ widgets: [
+                image("Sky", variable("sky"), #{ size: "large", text: |n| n, warn: |v| v == "fog" }),
+                image("Fn", #{ s: variable("sky") }, |i| `weather/${i.s}`),
+            ] });
+            "#,
+        )
+        .unwrap();
+        let widgets = &set.rooms()[0].widgets;
+        assert!(
+            matches!(&widgets[0].kind, WidgetKind::Image { script: false, inputs } if inputs.len() == 1)
+        );
+        assert!(matches!(
+            &widgets[1].kind,
+            WidgetKind::Image { script: true, .. }
+        ));
+        assert_eq!(widgets[0].options.size, Some(WidgetSize::Large));
+        let err = |widget: &str| {
+            RuleSet::compile(&format!(
+                r#"variable("sky", #{{ initial: "x" }}); room("Out", #{{ widgets: [ {widget} ] }});"#
+            ))
+            .unwrap_err()
+        };
+        assert!(
+            err(r#"image("S", variable("sky"), #{ unit: "%" })"#)
+                .contains("unknown option \"unit\"")
+        );
+        assert!(
+            err(r#"image("S", variable("sky"), #{ text: "x" })"#)
+                .contains("text should be a function")
+        );
+        assert!(err(r#"image("S", #{}, |i| "x")"#).contains("image(\"S\", ...): give it inputs"));
+        assert!(err(r#"image("S", variable("nope"))"#).contains("nope"));
+    }
+
+    #[test]
+    fn rooms_may_nest_functions_deeply() {
+        RuleSet::compile(
+            r#"
+            enumeration("Sky", ["fair_night", "heavysnow"]);
+            variable("sky", #{ initial: "fair_night", type: "Sky" });
+            fn sky(code) { code }
+            room("Outside", #{ widgets: [
+                section("Weather", [
+                    row([
+                        image("Now", #{ s: variable("sky") }, |i| `weather/${i.s}`,
+                              #{ text: |n| sky(n.split("/")[1]), alert: |v| v.contains("snow") }),
+                        display("D", #{ s: variable("sky") }, |i| if i.s == "x" { `a ${i.s}` } else { "b" },
+                                #{ warn: |v| if v.len() > 3 { v.contains("b") } else { false } }),
+                    ]),
+                ]),
+            ] });
+            "#,
+        )
+        .unwrap();
     }
 }

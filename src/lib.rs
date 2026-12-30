@@ -7,6 +7,7 @@ pub mod config;
 pub mod daemon;
 pub mod history;
 pub mod hub;
+pub mod images;
 pub mod log;
 pub mod mapper;
 pub mod model;

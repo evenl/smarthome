@@ -49,8 +49,10 @@ Shown when there are rooms. See [Automations](automations.md#rooms).
 
 - Every room as a card, with its widgets as tiles: a switch for a toggle, a
   button per value for an enumeration's selector, −/+ for a number's, a
-  slider, a button, and the displays' values.
+  slider, a button, the displays' values and the images.
 - A slider shows its value while you drag it, and sets it when you let go.
+- Images come from the `images/` folder next to `smarthome.toml`, and only
+  after logging in. Their `text` is the tooltip.
 - Sections are headings in the card; a row's tiles share the width. `size`
   makes a tile small, large (a big value) or as wide as the card. `warn` and
   `alert` colour a tile yellow or red.

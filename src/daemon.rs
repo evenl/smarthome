@@ -60,6 +60,7 @@ pub fn open_hub(config: &Config, dir: &Path) -> Result<(Hub, Vec<Box<dyn Source>
     hub.use_log(&config.log, dir);
     hub.use_catalog_file(dir.join("catalog.toml"));
     hub.use_home(config.home.as_ref().map(|h| (h.latitude, h.longitude)));
+    hub.use_images(dir.join(crate::images::IMAGES_DIR));
     hub.use_monitors(config.monitors.enabled);
     if config.monitors.enabled {
         hub.watch_profiles(&dir.join("battery_profiles.rhai"));

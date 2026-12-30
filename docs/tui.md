@@ -173,7 +173,8 @@ the right, and below them the devices of its location. How to make rooms:
 | `Tab` / `Esc` | Back to the rooms |
 
 A selector of an enumeration lists all its values, the current one marked. A
-display shows its value, or `—` until it has one, or its error in red.
+display shows its value, or `—` until it has one, or its error in red. An
+image shows its `text`, or else its name.
 
 Sections are headings; a row's widgets share one line. A value is yellow or
 red when its `warn` or `alert` says so. `size` is only used on the web page.

@@ -191,6 +191,21 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
 /// How a widget shows its value: in yellow or red when its `warn` or
 /// `alert` says so.
 fn widget_spans(app: &App, widget: &Widget, shown: Option<&WidgetState>) -> Vec<Span<'static>> {
+    // A terminal can't show an image: its text, and what's wrong with it.
+    if let (WidgetKind::Image { .. }, Some(text)) =
+        (&widget.kind, shown.and_then(|s| s.text.clone()))
+    {
+        let colour = match shown.and_then(|s| s.alarm) {
+            Some(Alarm::Alert) => Color::Red,
+            Some(Alarm::Warn) => Color::Yellow,
+            None => Color::Reset,
+        };
+        let mut spans = vec![Span::raw(text).bold().fg(colour)];
+        if let Some(e) = shown.and_then(|s| s.error.as_ref()) {
+            spans.push(Span::raw(format!("  {e}")).red());
+        }
+        return spans;
+    }
     if let Some(e) = shown.and_then(|s| s.error.as_ref()) {
         return vec![Span::raw(e.clone()).red()];
     }
@@ -262,7 +277,7 @@ fn widget_spans(app: &App, widget: &Widget, shown: Option<&WidgetState>) -> Vec<
             format!("[ {} ]", widget.label),
             Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )],
-        WidgetKind::Display { .. } => match text {
+        WidgetKind::Display { .. } | WidgetKind::Image { .. } => match text {
             Some(text) => vec![paint(Span::raw(text).bold())],
             None => none(),
         },

@@ -66,6 +66,8 @@ pub struct Web {
     password_hash: Arc<String>,
     /// Session tokens and when they run out.
     sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    /// The rooms' images (`images/` next to `smarthome.toml`).
+    images: Option<Arc<PathBuf>>,
 }
 
 impl Web {
@@ -77,7 +79,14 @@ impl Web {
             daemon,
             password_hash: Arc::new(password_hash.to_string()),
             sessions: Arc::default(),
+            images: None,
         })
+    }
+
+    /// Serving the rooms' images from `dir`.
+    pub fn with_images(mut self, dir: PathBuf) -> Self {
+        self.images = Some(Arc::new(dir));
+        self
     }
 
     /// The server, knowing each browser's address (for the daemon's log).
@@ -97,6 +106,7 @@ impl Web {
             .route("/login", get(login_page).post(login))
             .route("/logout", post(logout))
             .route("/ws", get(ws))
+            .route("/images/{*name}", get(image))
             .with_state(self)
     }
 
@@ -130,7 +140,8 @@ pub async fn run(config: &Config, dir: &Path) -> Result<()> {
         );
     };
     let socket = config.daemon.socket_path(dir);
-    let web = Web::new(Daemon::Socket(socket.clone()), hash)?;
+    let web = Web::new(Daemon::Socket(socket.clone()), hash)?
+        .with_images(dir.join(crate::images::IMAGES_DIR));
     let listener = tokio::net::TcpListener::bind(&config.web.listen)
         .await
         .with_context(|| format!("could not listen on {}", config.web.listen))?;
@@ -228,6 +239,41 @@ async fn app_js(State(web): State<Web>, headers: HeaderMap) -> Response {
 
 async fn style_css(State(web): State<Web>, headers: HeaderMap) -> Response {
     asset(&web, &headers, "text/css; charset=utf-8", STYLE_CSS)
+}
+
+/// A room's image, from the images folder. An SVG may hold scripts, so
+/// it's sandboxed: opened on its own, it can't run them.
+async fn image(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    if !web.logged_in(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some((path, kind)) = web
+        .images
+        .as_deref()
+        .and_then(|dir| crate::images::path(dir, &name))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(body) => (
+            [
+                (header::CONTENT_TYPE, kind),
+                (header::CACHE_CONTROL, "private, max-age=300"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+                ),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn login_page() -> Response {
