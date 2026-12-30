@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::automation::{
-    AutomationFile, RoomInfo, RoomState, RuleInfo, RuleState, TriggerInfo, TriggerState,
+    AutomationFile, CardInfo, CardState, RuleInfo, RuleState, TriggerInfo, TriggerState,
     VariableInfo,
 };
 use crate::battery::BatteryProfile;
@@ -23,7 +23,7 @@ use crate::node::{Node, Property, Value};
 use crate::store::{Location, LocationId, SavedDevice};
 
 /// Bumped when messages change incompatibly.
-pub const VERSION: u32 = 39;
+pub const VERSION: u32 = 40;
 
 /// A data source's connection (e.g. to the MQTT broker).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -150,15 +150,15 @@ pub enum Request {
     SnoozeNotification {
         id: u64,
     },
-    /// Sets a variable of the automations (of the type it holds); `room`
-    /// when set from a room's widget (for the log).
+    /// Sets a variable of the automations (of the type it holds); `card`
+    /// when set from a card's widget (for the log).
     SetVariable {
         name: String,
         value: Value,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        room: bool,
+        dashboard: bool,
     },
-    /// Presses a button of a room (by ID, see [`crate::automation::WidgetKind`]).
+    /// Presses a button of a card (by ID, see [`crate::automation::WidgetKind`]).
     PressButton {
         button: String,
     },
@@ -211,9 +211,9 @@ pub struct Snapshot {
     /// The states of the triggers, in the order of `automations.triggers`.
     #[serde(default)]
     pub trigger_states: Vec<TriggerState>,
-    /// What the widgets of `automations.rooms` show.
+    /// What the widgets of `automations.cards` show.
     #[serde(default)]
-    pub room_states: Vec<RoomState>,
+    pub card_states: Vec<CardState>,
     /// The value of each variable of `automations.variables`, by name.
     #[serde(default)]
     pub variables: Vec<(String, Value)>,
@@ -238,9 +238,9 @@ pub struct Automations {
     /// The global variables, then each file's own.
     #[serde(default)]
     pub variables: Vec<VariableInfo>,
-    /// The rooms of all files, likewise.
+    /// The cards of all files, likewise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rooms: Vec<RoomInfo>,
+    pub cards: Vec<CardInfo>,
     /// The `.rhai` files of the folder, by name, with their problems.
     #[serde(default)]
     pub files: Vec<AutomationFile>,
@@ -349,8 +349,8 @@ pub enum Event {
     TriggerStates(Vec<TriggerState>),
     /// The values of the variables changed.
     Variables(Vec<(String, Value)>),
-    /// What the rooms' widgets show changed (in the order of the rooms).
-    RoomStates(Vec<RoomState>),
+    /// What the cards' widgets show changed (in the order of the cards).
+    CardStates(Vec<CardState>),
     /// Total messages received from all sources (sent at most about once a second).
     MessageCount(u64),
     /// The values of the devices that can be set changed (see

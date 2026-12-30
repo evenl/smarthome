@@ -118,8 +118,8 @@ pub enum Screen {
     Monitors,
     History,
     Automations,
-    /// The rooms of the automations, with their widgets.
-    Rooms,
+    /// The cards of the automations, with their widgets.
+    Dashboard,
 }
 
 /// Time ranges of the graph: label and length in ms (`None` = everything).
@@ -258,9 +258,9 @@ pub enum Target {
     Rule(usize),
     /// A variable of the Automations screen.
     Variable(usize),
-    /// A room of the Rooms screen...
-    Room(usize),
-    /// ...and a widget of the selected room...
+    /// A card of the Dashboard...
+    Card(usize),
+    /// ...and a widget of the selected card...
     Widget(usize),
     /// ...and the bar of a slider: `width` cells from column `x`.
     SliderBar {
@@ -495,7 +495,7 @@ pub struct MenuItem {
 pub enum MenuAction {
     Configuration,
     Monitors,
-    Rooms,
+    Dashboard,
     Automations,
     Quit,
 }
@@ -504,7 +504,7 @@ pub enum MenuAction {
 pub const MENU: [(&str, MenuAction); 5] = [
     ("Configuration", MenuAction::Configuration),
     ("Monitors", MenuAction::Monitors),
-    ("Rooms", MenuAction::Rooms),
+    ("Dashboard", MenuAction::Dashboard),
     ("Automations", MenuAction::Automations),
     ("Quit", MenuAction::Quit),
 ];
@@ -718,16 +718,16 @@ pub struct App {
     pub automations: Automations,
     pub rule_states: Vec<RuleState>,
     pub trigger_states: Vec<TriggerState>,
-    /// What the rooms' widgets show (in the order of `automations.rooms`).
-    pub room_states: Vec<crate::automation::RoomState>,
+    /// What the cards' widgets show (in the order of `automations.cards`).
+    pub card_states: Vec<crate::automation::CardState>,
     /// When (by this TUI's clock) each trigger was last seen firing, for
     /// highlighting it a moment; the daemon's clock may differ.
     pub trigger_seen_firing: BTreeMap<String, std::time::Instant>,
     /// Selected rule of the Automations screen...
     pub rules_index: usize,
-    /// The Rooms screen: the selected room, its selected widget, and
+    /// The Dashboard: the selected card, its selected widget, and
     /// whether the widgets have the focus.
-    pub rooms_index: usize,
+    pub cards_index: usize,
     pub widget_index: usize,
     pub widgets_focused: bool,
     /// ...whether the map of all rules is shown instead of one rule...
@@ -829,10 +829,10 @@ impl App {
             automations: Automations::default(),
             rule_states: Vec::new(),
             trigger_states: Vec::new(),
-            room_states: Vec::new(),
+            card_states: Vec::new(),
             trigger_seen_firing: BTreeMap::new(),
             rules_index: 0,
-            rooms_index: 0,
+            cards_index: 0,
             widget_index: 0,
             widgets_focused: false,
             rules_map: false,
@@ -919,7 +919,7 @@ impl App {
                 | Screen::Monitors
                 | Screen::History
                 | Screen::Automations
-                | Screen::Rooms,
+                | Screen::Dashboard,
                 _,
             ) => {
                 return (None, None);
@@ -1009,7 +1009,7 @@ impl App {
         self.automations = snapshot.automations;
         self.rule_states = snapshot.rule_states;
         self.trigger_states = snapshot.trigger_states;
-        self.room_states = snapshot.room_states;
+        self.card_states = snapshot.card_states;
         self.variables = snapshot.variables;
         self.controls = snapshot.controls;
         self.history_backend = snapshot.history;
@@ -1071,7 +1071,7 @@ impl App {
                 self.trigger_states = states;
             }
             Event::Variables(variables) => self.variables = variables,
-            Event::RoomStates(states) => self.room_states = states,
+            Event::CardStates(states) => self.card_states = states,
             Event::Controls(controls) => self.controls = controls,
             Event::MessageCount(n) => self.message_count = n,
         }
@@ -1220,7 +1220,7 @@ impl App {
             Screen::Monitors => self.monitors_key(key.code, confirm),
             Screen::History => self.history_key(key.code),
             Screen::Automations => self.automations_key(key.code),
-            Screen::Rooms => self.rooms_key(key.code),
+            Screen::Dashboard => self.dashboard_key(key.code),
         }
         self.clamp();
     }
@@ -1389,11 +1389,11 @@ impl App {
                 }
             }
             Target::VariableChoice(i) => self.choose_variable_value(i),
-            Target::Room(i) => {
-                if self.rooms_index != i {
+            Target::Card(i) => {
+                if self.cards_index != i {
                     self.widget_index = 0;
                 }
-                self.rooms_index = i;
+                self.cards_index = i;
                 self.widgets_focused = false;
             }
             Target::Widget(i) => {
@@ -1606,7 +1606,7 @@ impl App {
             .copied()
             .filter(|(_, action)| *action != MenuAction::Monitors || self.monitors_enabled)
             .filter(|(_, action)| {
-                *action != MenuAction::Rooms || !self.automations.rooms.is_empty()
+                *action != MenuAction::Dashboard || !self.automations.cards.is_empty()
             })
             .collect()
     }
@@ -1618,7 +1618,7 @@ impl App {
         match action {
             MenuAction::Configuration => self.screen = Screen::Configuration,
             MenuAction::Monitors => self.screen = Screen::Monitors,
-            MenuAction::Rooms => self.screen = Screen::Rooms,
+            MenuAction::Dashboard => self.screen = Screen::Dashboard,
             MenuAction::Automations => {
                 self.screen = Screen::Automations;
                 // Start on a rule rather than on its (open) file's row.
@@ -1738,33 +1738,33 @@ impl App {
         }
     }
 
-    /// The room selected on the Rooms screen...
-    pub fn room(&self) -> Option<&crate::automation::RoomInfo> {
-        self.automations.rooms.get(self.rooms_index)
+    /// The card selected on the Dashboard...
+    pub fn card(&self) -> Option<&crate::automation::CardInfo> {
+        self.automations.cards.get(self.cards_index)
     }
 
     /// ...and what its widgets show.
-    pub fn room_state(&self, name: &str) -> Option<&crate::automation::RoomState> {
-        self.room_states.iter().find(|s| s.name == name)
+    pub fn card_state(&self, name: &str) -> Option<&crate::automation::CardState> {
+        self.card_states.iter().find(|s| s.name == name)
     }
 
     pub fn variable_info(&self, id: &str) -> Option<&crate::automation::VariableInfo> {
         self.automations.variables.iter().find(|v| v.id == id)
     }
 
-    fn rooms_key(&mut self, code: KeyCode) {
-        let widgets = self.room().map_or(0, |r| r.widgets.len());
+    fn dashboard_key(&mut self, code: KeyCode) {
+        let widgets = self.card().map_or(0, |r| r.widgets.len());
         if !self.widgets_focused {
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    if self.rooms_index > 0 {
-                        self.rooms_index -= 1;
+                    if self.cards_index > 0 {
+                        self.cards_index -= 1;
                         self.widget_index = 0;
                     }
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if self.rooms_index + 1 < self.automations.rooms.len() {
-                        self.rooms_index += 1;
+                    if self.cards_index + 1 < self.automations.cards.len() {
+                        self.cards_index += 1;
                         self.widget_index = 0;
                     }
                 }
@@ -1802,7 +1802,7 @@ impl App {
     fn use_widget(&mut self, forward: bool) {
         use crate::automation::WidgetKind;
         let Some(widget) = self
-            .room()
+            .card()
             .and_then(|r| r.widgets.get(self.widget_index))
             .cloned()
         else {
@@ -1811,7 +1811,7 @@ impl App {
         match &widget.kind {
             WidgetKind::Toggle { variable } => {
                 if let Some(Value::Bool(b)) = self.variable(variable).cloned() {
-                    self.send_room_variable(variable, Value::Bool(!b));
+                    self.send_card_variable(variable, Value::Bool(!b));
                 }
             }
             WidgetKind::Selector { variable } => {
@@ -1842,7 +1842,7 @@ impl App {
                     _ => None,
                 };
                 if let Some(next) = next.filter(|n| Some(n) != current.as_ref()) {
-                    self.send_room_variable(variable, next);
+                    self.send_card_variable(variable, next);
                 }
             }
             WidgetKind::Button { button } => {
@@ -1869,7 +1869,7 @@ impl App {
     fn selected_slider(&self) -> Option<(crate::automation::VariableInfo, Value)> {
         use crate::automation::WidgetKind;
         let Some(WidgetKind::Slider { variable }) = self
-            .room()
+            .card()
             .and_then(|r| r.widgets.get(self.widget_index))
             .map(|w| &w.kind)
         else {
@@ -1889,7 +1889,7 @@ impl App {
         let range = info.max.unwrap_or(0.0) - info.min.unwrap_or(0.0);
         let steps = (range / 10.0 / info.slider_step()).round().max(1.0);
         if let Some(next) = info.slid(&current, if up { steps } else { -steps }) {
-            self.send_room_variable(&info.id, next);
+            self.send_card_variable(&info.id, next);
         }
     }
 
@@ -1899,7 +1899,7 @@ impl App {
             return;
         };
         if let Some(next) = info.slider_value(fraction).filter(|n| *n != current) {
-            self.send_room_variable(&info.id, next);
+            self.send_card_variable(&info.id, next);
         }
     }
 
@@ -1909,12 +1909,12 @@ impl App {
         use crate::automation::WidgetKind;
         if let Some((info, current)) = self.selected_slider() {
             if let Some(next) = info.slid(&current, if up { 1.0 } else { -1.0 }) {
-                self.send_room_variable(&info.id, next);
+                self.send_card_variable(&info.id, next);
             }
             return;
         }
         let Some(WidgetKind::Selector { variable }) = self
-            .room()
+            .card()
             .and_then(|r| r.widgets.get(self.widget_index))
             .map(|w| w.kind.clone())
         else {
@@ -1939,16 +1939,16 @@ impl App {
             _ => info.stepped(&current, up),
         };
         if let Some(next) = next {
-            self.send_room_variable(&variable, next);
+            self.send_card_variable(&variable, next);
         }
     }
 
-    fn send_room_variable(&mut self, id: &str, value: Value) {
+    fn send_card_variable(&mut self, id: &str, value: Value) {
         self.send(
             Request::SetVariable {
                 name: id.to_string(),
                 value,
-                room: true,
+                dashboard: true,
             },
             Pending::Notice,
         );
@@ -2005,7 +2005,7 @@ impl App {
                         Request::SetVariable {
                             name,
                             value: Value::Bool(!b),
-                            room: false,
+                            dashboard: false,
                         },
                         Pending::Notice,
                     );
@@ -2023,7 +2023,7 @@ impl App {
                             Request::SetVariable {
                                 name,
                                 value,
-                                room: false,
+                                dashboard: false,
                             },
                             Pending::Notice,
                         );
@@ -2073,7 +2073,7 @@ impl App {
                     Request::SetVariable {
                         name,
                         value,
-                        room: false,
+                        dashboard: false,
                     },
                     Pending::Notice,
                 );
@@ -2128,7 +2128,7 @@ impl App {
             Request::SetVariable {
                 name,
                 value: Value::Text(value),
-                room: false,
+                dashboard: false,
             },
             Pending::Notice,
         );
@@ -3185,13 +3185,13 @@ impl App {
         self.devices_index = self.devices_index.min(last(self.selected.len()));
         self.monitors_index = self.monitors_index.min(last(self.monitors.len()));
         self.rules_index = self.rules_index.min(last(self.automation_entries().len()));
-        self.rooms_index = self.rooms_index.min(last(self.automations.rooms.len()));
-        let widgets = self.room().map_or(0, |r| r.widgets.len());
+        self.cards_index = self.cards_index.min(last(self.automations.cards.len()));
+        let widgets = self.card().map_or(0, |r| r.widgets.len());
         self.widget_index = self.widget_index.min(last(widgets));
         if widgets == 0 {
             self.widgets_focused = false;
         }
-        if self.screen == Screen::Rooms && self.automations.rooms.is_empty() {
+        if self.screen == Screen::Dashboard && self.automations.cards.is_empty() {
             self.screen = Screen::MainMenu;
         }
         self.variables_index = self

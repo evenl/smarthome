@@ -90,7 +90,7 @@ prefix keeps it the same device: name, location, history. The model
 A `metno` source fetches the weather forecast for a place from MET Norway, the
 forecast behind yr.no. The place becomes a device, `metno:<name>`, of kind
 `weather`. Add it to My devices like any other device, and use its values in
-history, monitors, automations and rooms.
+history, monitors, automations and cards.
 
 ```toml
 [[source]]

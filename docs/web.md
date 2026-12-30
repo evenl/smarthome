@@ -43,11 +43,11 @@ Shown when monitors are on. See [Devices](devices.md#monitors).
 - "Add monitor" opens the form for a new one, with the same suggestions as the
   TUI. −/+ step the threshold.
 
-### Rooms
+### Dashboard
 
-Shown when there are rooms. See [Automations](automations.md#rooms).
+Shown when there are cards. See [Automations](automations.md#cards).
 
-- Every room as a card, with its widgets as tiles: a switch for a toggle, a
+- Every card, with its widgets as tiles: a switch for a toggle, a
   button per value for an enumeration's selector, −/+ for a number's, a
   slider, a button, the displays' values and the images.
 - A slider shows its value while you drag it, and sets it when you let go.
@@ -56,7 +56,7 @@ Shown when there are rooms. See [Automations](automations.md#rooms).
 - Sections are headings in the card; a row's tiles share the width. `size`
   makes a tile small, large (a big value) or as wide as the card. `warn` and
   `alert` colour a tile yellow or red.
-- The devices of the room's location below; click one to open it in My
+- The devices of the card's location below; click one to open it in My
   devices.
 - A button input on the Automations page links here.
 

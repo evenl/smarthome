@@ -42,7 +42,7 @@ pub enum InputSource {
     /// What smarthomed is doing: "start", "reload" (of the input's file),
     /// "running" or "stopping" (see [`APP_STATES`]).
     AppState,
-    /// A button of a room, by its ID (`file.rhai::name`): `true` while it
+    /// A button of a card, by its ID (`file.rhai::name`): `true` while it
     /// is being pressed (one pass), else `false`.
     Button(String),
 }
@@ -570,20 +570,20 @@ pub struct AutomationFile {
     pub error: Option<String>,
 }
 
-/// A room: widgets to see and change things, on the Rooms screen.
+/// A card: widgets to see and change things, on the Dashboard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoomInfo {
+pub struct CardInfo {
     /// Unique among all files (ignoring case).
     pub name: String,
     /// The file it is defined in.
     pub file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// A location of My devices whose devices are listed with the room.
+    /// A location of My devices whose devices are listed with the card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     /// All its widgets, in the order they are written (the order of
-    /// [`RoomState::widgets`])...
+    /// [`CardState::widgets`])...
     pub widgets: Vec<Widget>,
     /// ...and how they are laid out: sections of rows of widgets (by
     /// index into `widgets`).
@@ -591,7 +591,7 @@ pub struct RoomInfo {
     pub sections: Vec<Section>,
 }
 
-/// A part of a room, under its title if it has one.
+/// A part of a card, under its title if it has one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Section {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -599,7 +599,7 @@ pub struct Section {
     pub rows: Vec<Row>,
 }
 
-/// Widgets (indices into [`RoomInfo::widgets`]) side by side (`fixed`,
+/// Widgets (indices into [`CardInfo::widgets`]) side by side (`fixed`,
 /// from `row([...])`), or flowing onto as many lines as they need.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {
@@ -624,7 +624,7 @@ pub enum WidgetSize {
     Normal,
     /// A big value.
     Large,
-    /// The whole width of the room.
+    /// The whole width of the card.
     Wide,
 }
 
@@ -710,9 +710,9 @@ pub struct WidgetState {
     pub error: Option<String>,
 }
 
-/// The state of a room's widgets, in the order of [`RoomInfo::widgets`].
+/// The state of a card's widgets, in the order of [`CardInfo::widgets`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoomState {
+pub struct CardState {
     pub name: String,
     pub widgets: Vec<WidgetState>,
 }
@@ -736,7 +736,7 @@ struct WidgetScripts {
     alert: Option<FnPtr>,
 }
 
-/// `section(...)` or `row(...)` in a room's widgets.
+/// `section(...)` or `row(...)` in a card's widgets.
 #[derive(Clone)]
 enum LayoutDecl {
     Section(String, Vec<LayoutItem>),
@@ -889,7 +889,7 @@ fn layout_items(what: &str, list: Array, rows: bool) -> Result<Vec<LayoutItem>, 
                 LayoutDecl::Row(widgets) if rows => items.push(LayoutItem::Row(widgets)),
                 LayoutDecl::Row(_) => return Err(format!("{what}: a row can't hold a row")),
                 LayoutDecl::Section(..) => {
-                    return Err(format!("{what}: a section can only be in a room's widgets"));
+                    return Err(format!("{what}: a section can only be in a card's widgets"));
                 }
             }
         } else {
@@ -905,10 +905,10 @@ fn layout_items(what: &str, list: Array, rows: bool) -> Result<Vec<LayoutItem>, 
     Ok(items)
 }
 
-/// A room as declared in a file: its variables, buttons and rules as
+/// A card as declared in a file: its variables, buttons and rules as
 /// written (names).
-struct Room {
-    info: RoomInfo,
+struct Card {
+    info: CardInfo,
     /// The functions of each widget (as `info.widgets`).
     scripts: Vec<WidgetScripts>,
 }
@@ -1072,7 +1072,7 @@ struct Calls {
     triggers: Vec<(String, Map)>,
     variables: Vec<(String, Map)>,
     enumerations: Vec<(String, Array, Map)>,
-    rooms: Vec<(String, Map)>,
+    cards: Vec<(String, Map)>,
 }
 
 type Found = Arc<Mutex<Calls>>;
@@ -1086,7 +1086,7 @@ pub struct FileRules {
     triggers: Vec<Trigger>,
     variables: Vec<VarDecl>,
     enumerations: Vec<EnumDecl>,
-    rooms: Vec<Room>,
+    cards: Vec<Card>,
 }
 
 impl std::fmt::Debug for FileRules {
@@ -1103,7 +1103,7 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(MAX_OPERATIONS);
     engine.set_max_call_levels(32);
-    // Rooms nest deeply: room, section, row, widget, options, function.
+    // Cards nest deeply: card, section, row, widget, options, function.
     engine.set_max_expr_depths(256, 128);
     engine.set_max_string_size(10_000);
     engine.set_max_array_size(10_000);
@@ -1174,12 +1174,12 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
     );
     let calls = found;
     engine.register_fn(
-        "room",
+        "card",
         move |name: &str, fields: Map| -> Result<(), Box<rhai::EvalAltResult>> {
             calls
                 .lock()
                 .map_err(|_| "rules are locked")?
-                .rooms
+                .cards
                 .push((name.to_string(), fields));
             Ok(())
         },
@@ -1682,17 +1682,17 @@ impl FileRules {
             }
             triggers.push(trigger);
         }
-        let mut rooms: Vec<Room> = Vec::new();
-        for (room, fields) in found.rooms {
-            let mut room = Self::check_room(room.trim(), fields)?;
-            room.info.file = name.to_string();
-            if rooms
+        let mut cards: Vec<Card> = Vec::new();
+        for (card, fields) in found.cards {
+            let mut card = Self::check_card(card.trim(), fields)?;
+            card.info.file = name.to_string();
+            if cards
                 .iter()
-                .any(|r| r.info.name.eq_ignore_ascii_case(&room.info.name))
+                .any(|r| r.info.name.eq_ignore_ascii_case(&card.info.name))
             {
-                return Err(format!("There are two rooms named \"{}\"", room.info.name));
+                return Err(format!("There are two cards named \"{}\"", card.info.name));
             }
-            rooms.push(room);
+            cards.push(card);
         }
         Ok(Self {
             name: name.to_string(),
@@ -1702,7 +1702,7 @@ impl FileRules {
             triggers,
             variables,
             enumerations,
-            rooms,
+            cards,
         })
     }
 
@@ -1710,11 +1710,11 @@ impl FileRules {
         &self.name
     }
 
-    fn check_room(name: &str, fields: Map) -> Result<Room, String> {
+    fn check_card(name: &str, fields: Map) -> Result<Card, String> {
         if name.is_empty() {
-            return Err("A room has no name".into());
+            return Err("A card has no name".into());
         }
-        let what = format!("Room \"{name}\"");
+        let what = format!("Card \"{name}\"");
         let text = |field: &str, d: &Dynamic| -> Result<Option<String>, String> {
             d.clone()
                 .into_string()
@@ -1804,8 +1804,8 @@ impl FileRules {
         if widgets.is_empty() && location.is_none() {
             return Err(format!("{what}: give it widgets or a location"));
         }
-        Ok(Room {
-            info: RoomInfo {
+        Ok(Card {
+            info: CardInfo {
                 name: name.to_string(),
                 file: String::new(),
                 description,
@@ -2413,10 +2413,10 @@ pub struct RuleSet {
     triggers: Vec<(usize, usize)>,
     /// ...and with its variables resolved.
     trigger_infos: Vec<TriggerInfo>,
-    /// Each room as (file, room) indices, in file order...
-    rooms: Vec<(usize, usize)>,
+    /// Each card as (file, card) indices, in file order...
+    cards: Vec<(usize, usize)>,
     /// ...and with its variables, buttons and rules resolved.
-    room_infos: Vec<RoomInfo>,
+    card_infos: Vec<CardInfo>,
     /// Indices into `infos`, each rule after the rules it uses.
     order: Vec<usize>,
     /// Global variables first, then each file's own.
@@ -2659,7 +2659,7 @@ impl RuleSet {
         // and triggers are named per file (see `resolve_rule`).
         let mut global_types: HashMap<String, (usize, Enumeration)> = HashMap::new();
         let mut global_vars: HashMap<String, usize> = HashMap::new();
-        let mut room_names: HashMap<String, usize> = HashMap::new();
+        let mut card_names: HashMap<String, usize> = HashMap::new();
         for (f, file) in files.iter().enumerate() {
             let clash = |what: &str, name: &str, other: usize| {
                 Err(vec![(
@@ -2677,13 +2677,13 @@ impl RuleSet {
                     return clash("Global variable", &v.name, other);
                 }
             }
-            for r in &file.rooms {
-                if let Some(&other) = room_names.get(&r.info.name.to_lowercase()) {
-                    return clash("Room", &r.info.name, other);
+            for r in &file.cards {
+                if let Some(&other) = card_names.get(&r.info.name.to_lowercase()) {
+                    return clash("Card", &r.info.name, other);
                 }
             }
-            for r in &file.rooms {
-                room_names.insert(r.info.name.to_lowercase(), f);
+            for r in &file.cards {
+                card_names.insert(r.info.name.to_lowercase(), f);
             }
             for e in file.enumerations.iter().filter(|e| e.global) {
                 global_types.insert(e.enumeration.name.clone(), (f, e.enumeration.clone()));
@@ -2765,10 +2765,10 @@ impl RuleSet {
         }
         let mut variables = globals;
         variables.extend(locals);
-        // The buttons of the rooms: (file, name).
+        // The buttons of the cards: (file, name).
         let mut buttons: Vec<(usize, String)> = Vec::new();
         for (f, file) in files.iter().enumerate() {
-            for w in file.rooms.iter().flat_map(|r| &r.info.widgets) {
+            for w in file.cards.iter().flat_map(|r| &r.info.widgets) {
                 if let WidgetKind::Button { button } = &w.kind
                     && !buttons.iter().any(|(bf, b)| *bf == f && b == button)
                 {
@@ -2791,7 +2791,7 @@ impl RuleSet {
             match others.as_slice() {
                 [one] => Ok(id(*one)),
                 [] => Err(format!(
-                    "there is no button \"{name}\"; put button(label, \"{name}\") in a room"
+                    "there is no button \"{name}\"; put button(label, \"{name}\") in a card"
                 )),
                 _ => Err(format!("several files have a button \"{name}\"")),
             }
@@ -2914,8 +2914,8 @@ impl RuleSet {
                 trigger_infos.push(info);
             }
         }
-        let mut rooms = Vec::new();
-        let mut room_infos = Vec::new();
+        let mut cards = Vec::new();
+        let mut card_infos = Vec::new();
         for (f, file) in files.iter().enumerate() {
             let resolve = |name: &str| {
                 variables
@@ -2927,14 +2927,14 @@ impl RuleSet {
                             .find(|v| v.name == name && v.file.is_none())
                     })
             };
-            for (r, room) in file.rooms.iter().enumerate() {
-                let mut info = room.info.clone();
-                let room_name = info.name.clone();
+            for (r, card) in file.cards.iter().enumerate() {
+                let mut info = card.info.clone();
+                let card_name = info.name.clone();
                 let mut later = Vec::new();
                 for w in &mut info.widgets {
                     let label = w.label.clone();
                     let mut problem = |text: String| {
-                        failed.push((f, format!("Room \"{room_name}\": {label}: {text}")))
+                        failed.push((f, format!("Card \"{card_name}\": {label}: {text}")))
                     };
                     let missing = |name: &str| {
                         format!(
@@ -3029,8 +3029,8 @@ impl RuleSet {
                     }
                 }
                 failed.extend(later);
-                rooms.push((f, r));
-                room_infos.push(info);
+                cards.push((f, r));
+                card_infos.push(info);
             }
         }
         if !failed.is_empty() {
@@ -3050,8 +3050,8 @@ impl RuleSet {
             infos,
             triggers,
             trigger_infos,
-            rooms,
-            room_infos,
+            cards,
+            card_infos,
             order,
             variables,
             home: None,
@@ -3138,26 +3138,26 @@ impl RuleSet {
             .collect()
     }
 
-    /// The rooms (all files, in file order), for the frontends.
-    pub fn rooms(&self) -> &[RoomInfo] {
-        &self.room_infos
+    /// The cards (all files, in file order), for the frontends.
+    pub fn cards(&self) -> &[CardInfo] {
+        &self.card_infos
     }
 
-    /// The text display `widget` of room `room` works out from its input
+    /// The text display `widget` of card `card` works out from its input
     /// values (one per input).
     pub fn display_text(
         &self,
-        room: usize,
+        card: usize,
         widget: usize,
         values: &[Value],
     ) -> Result<String, String> {
-        let (f, r) = self.rooms[room];
+        let (f, r) = self.cards[card];
         let file = &self.files[f];
-        let Some(script) = &file.rooms[r].scripts[widget].display else {
+        let Some(script) = &file.cards[r].scripts[widget].display else {
             return Err("it has no function".into());
         };
         let (WidgetKind::Display { inputs, .. } | WidgetKind::Image { inputs, .. }) =
-            &self.room_infos[room].widgets[widget].kind
+            &self.card_infos[card].widgets[widget].kind
         else {
             return Err("it isn't a display".into());
         };
@@ -3181,13 +3181,13 @@ impl RuleSet {
     /// one.
     pub fn image_text(
         &self,
-        room: usize,
+        card: usize,
         widget: usize,
         name: &str,
     ) -> Option<Result<String, String>> {
-        let (f, r) = self.rooms[room];
+        let (f, r) = self.cards[card];
         let file = &self.files[f];
-        let script = file.rooms[r].scripts[widget].text.as_ref()?;
+        let script = file.cards[r].scripts[widget].text.as_ref()?;
         Some(
             script
                 .call::<Dynamic>(&file.engine, &file.ast, (Dynamic::from(name.to_string()),))
@@ -3200,13 +3200,13 @@ impl RuleSet {
     /// value (`alert` first).
     pub fn widget_alarm(
         &self,
-        room: usize,
+        card: usize,
         widget: usize,
         value: &Value,
     ) -> Result<Option<Alarm>, String> {
-        let (f, r) = self.rooms[room];
+        let (f, r) = self.cards[card];
         let file = &self.files[f];
-        let scripts = &file.rooms[r].scripts[widget];
+        let scripts = &file.cards[r].scripts[widget];
         for (name, script, alarm) in [
             ("alert", &scripts.alert, Alarm::Alert),
             ("warn", &scripts.warn, Alarm::Warn),
@@ -3224,9 +3224,9 @@ impl RuleSet {
         Ok(None)
     }
 
-    /// No rules, triggers or rooms.
+    /// No rules, triggers or cards.
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.triggers.is_empty() && self.rooms.is_empty()
+        self.rules.is_empty() && self.triggers.is_empty() && self.cards.is_empty()
     }
 
     /// The triggers (all files, in file order), for the frontends.
@@ -4054,14 +4054,14 @@ mod tests {
     }
 
     #[test]
-    fn rooms_hold_widgets_of_the_files_variables_and_buttons() {
+    fn cards_hold_widgets_of_the_files_variables_and_buttons() {
         let set = RuleSet::compile(
             r#"
             enumeration("Mode", ["home", "away"]);
             variable("mode", #{ type: "Mode", initial: "home" });
             variable("guests", #{ initial: false });
             variable("level", #{ initial: 50, min: 0, max: 100, step: 10 });
-            room("Living room", #{
+            card("Living room", #{
                 location: "Stue",
                 description: "Downstairs",
                 widgets: [
@@ -4082,23 +4082,23 @@ mod tests {
             "#,
         )
         .unwrap();
-        let room = &set.rooms()[0];
-        assert_eq!(room.name, "Living room");
-        assert_eq!(room.location.as_deref(), Some("Stue"));
-        assert_eq!(room.widgets.len(), 7);
+        let card = &set.cards()[0];
+        assert_eq!(card.name, "Living room");
+        assert_eq!(card.location.as_deref(), Some("Stue"));
+        assert_eq!(card.widgets.len(), 7);
         assert_eq!(
-            room.widgets[0].kind,
+            card.widgets[0].kind,
             WidgetKind::Toggle {
                 variable: "test.rhai::guests".into()
             }
         );
         assert_eq!(
-            room.widgets[3].kind,
+            card.widgets[3].kind,
             WidgetKind::Button {
                 button: "test.rhai::movie".into()
             }
         );
-        let WidgetKind::Display { inputs, script } = &room.widgets[5].kind else {
+        let WidgetKind::Display { inputs, script } = &card.widgets[5].kind else {
             panic!()
         };
         assert_eq!(
@@ -4115,42 +4115,42 @@ mod tests {
     }
 
     #[test]
-    fn rooms_with_mistakes_are_refused() {
+    fn cards_with_mistakes_are_refused() {
         let err = |text: &str| RuleSet::compile(text).unwrap_err();
         let vars = r#"variable("n", #{ initial: 1 }); variable("b", #{ initial: false });"#;
-        let room =
-            |widgets: &str| format!(r#"{vars} room("Hall", #{{ widgets: [ {widgets} ] }});"#);
+        let card =
+            |widgets: &str| format!(r#"{vars} card("Hall", #{{ widgets: [ {widgets} ] }});"#);
         assert!(
-            err(&room(r#"toggle("N", variable("n"))"#))
+            err(&card(r#"toggle("N", variable("n"))"#))
                 .contains("a toggle needs a variable of true or false")
         );
-        assert!(err(&room(r#"selector("B", variable("b"))"#)).contains("a selector needs"));
-        assert!(err(&room(r#"selector("N", variable("n"))"#)).contains("a selector needs"));
-        assert!(err(&room(r#"toggle("X", variable("x"))"#)).contains("no variable \"x\""));
+        assert!(err(&card(r#"selector("B", variable("b"))"#)).contains("a selector needs"));
+        assert!(err(&card(r#"selector("N", variable("n"))"#)).contains("a selector needs"));
+        assert!(err(&card(r#"toggle("X", variable("x"))"#)).contains("no variable \"x\""));
         assert!(
-            err(&room(r#"toggle("V", value("Hall/Lamp", "state"))"#))
+            err(&card(r#"toggle("V", value("Hall/Lamp", "state"))"#))
                 .contains("give it a variable")
         );
-        assert!(err(&room(r#""hello""#)).contains("a widget should be"));
+        assert!(err(&card(r#""hello""#)).contains("a widget should be"));
         assert!(
-            err(&format!(r#"{vars} room("Hall", #{{ widget: [] }});"#)).contains("unknown field")
+            err(&format!(r#"{vars} card("Hall", #{{ widget: [] }});"#)).contains("unknown field")
         );
-        assert!(err(&format!(r#"{vars} room("Hall", #{{}});"#)).contains("widgets or a location"));
+        assert!(err(&format!(r#"{vars} card("Hall", #{{}});"#)).contains("widgets or a location"));
         assert!(
-            err(r#"room("A", #{ location: "x" }); room("a", #{ location: "y" });"#)
-                .contains("two rooms")
+            err(r#"card("A", #{ location: "x" }); card("a", #{ location: "y" });"#)
+                .contains("two cards")
         );
         assert!(
             err(r#"rule("R", #{ inputs: #{ b: button("nope") }, when: |i| i.b });"#)
                 .contains("there is no button \"nope\"")
         );
-        // Room names are shared by all files; a button can be another file's.
+        // Card names are shared by all files; a button can be another file's.
         let (set, errors) = RuleSet::compile_files(&[
             (
                 "a.rhai",
-                r#"room("Hall", #{ widgets: [ button("Go", "go") ] });"#,
+                r#"card("Hall", #{ widgets: [ button("Go", "go") ] });"#,
             ),
-            ("b.rhai", r#"room("hall", #{ location: "Hall" });"#),
+            ("b.rhai", r#"card("hall", #{ location: "Hall" });"#),
             (
                 "c.rhai",
                 r#"trigger("T", #{ inputs: #{ b: button("go") }, notify: "go" });"#,
@@ -4160,7 +4160,7 @@ mod tests {
         assert!(
             errors[0]
                 .1
-                .contains("Room \"hall\" is also defined in a.rhai")
+                .contains("Card \"hall\" is also defined in a.rhai")
         );
         assert_eq!(set.file_names(), ["a.rhai", "c.rhai"]);
         assert_eq!(
@@ -4170,14 +4170,14 @@ mod tests {
     }
 
     #[test]
-    fn rooms_are_laid_out_in_sections_and_rows() {
+    fn cards_are_laid_out_in_sections_and_rows() {
         let set = RuleSet::compile(
             r#"
             variable("a", #{ initial: false });
             variable("n", #{ initial: 1, step: 1 });
             enumeration("Mode", ["home", "away"]);
             variable("mode", #{ type: "Mode", initial: "home" });
-            room("Hall", #{
+            card("Hall", #{
                 widgets: [
                     toggle("A", variable("a"), #{ labels: ["Open", "Closed"], alert: |v| v }),
                     button("Go", "go", #{ size: "wide" }),
@@ -4193,11 +4193,11 @@ mod tests {
             "#,
         )
         .unwrap();
-        let room = &set.rooms()[0];
-        let labels: Vec<&str> = room.widgets.iter().map(|w| w.label.as_str()).collect();
+        let card = &set.cards()[0];
+        let labels: Vec<&str> = card.widgets.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(labels, ["A", "Go", "T", "H", "N", "M", "Text"]);
         type Layout<'a> = Vec<(Option<&'a str>, Vec<(Vec<usize>, bool)>)>;
-        let layout: Layout = room
+        let layout: Layout = card
             .sections
             .iter()
             .map(|s| {
@@ -4221,13 +4221,13 @@ mod tests {
                 (None, vec![(vec![6], false)]),
             ]
         );
-        let o = &room.widgets[2].options;
+        let o = &card.widgets[2].options;
         assert_eq!(
             (o.decimals, o.unit.as_deref(), o.size),
             (Some(1), Some("°C"), Some(WidgetSize::Large))
         );
         assert_eq!(
-            room.widgets[0].options.labels,
+            card.widgets[0].options.labels,
             Some(("Open".into(), "Closed".into()))
         );
         assert_eq!(
@@ -4244,7 +4244,7 @@ mod tests {
             RuleSet::compile(&format!(
                 r#"variable("a", #{{ initial: false }}); enumeration("E", ["x"]);
                    variable("e", #{{ type: "E", initial: "x" }});
-                   room("Hall", #{{ widgets: [ {widgets} ] }});"#
+                   card("Hall", #{{ widgets: [ {widgets} ] }});"#
             ))
             .unwrap_err()
         };
@@ -4282,7 +4282,7 @@ mod tests {
             r#"
             variable("level", #{ initial: 40, min: 0, max: 100, step: 5 });
             variable("warm", #{ initial: 20.5, min: 15, max: 25 });
-            room("Hall", #{ widgets: [
+            card("Hall", #{ widgets: [
                 slider("Level", variable("level"), #{ unit: "%", alert: |v| v > 90 }),
                 slider("Warm", variable("warm")),
             ] });
@@ -4290,7 +4290,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            set.rooms()[0].widgets[0].kind,
+            set.cards()[0].widgets[0].kind,
             WidgetKind::Slider {
                 variable: "test.rhai::level".into()
             }
@@ -4320,7 +4320,7 @@ mod tests {
 
         let err = |vars: &str| {
             RuleSet::compile(&format!(
-                r#"{vars} room("Hall", #{{ widgets: [ slider("S", variable("s")) ] }});"#
+                r#"{vars} card("Hall", #{{ widgets: [ slider("S", variable("s")) ] }});"#
             ))
             .unwrap_err()
         };
@@ -4331,7 +4331,7 @@ mod tests {
         assert!(err(r#"variable("s", #{ initial: "x" });"#).contains("a slider needs"));
         assert!(
             RuleSet::compile(r#"variable("s", #{ initial: 1, min: 0, max: 5 });
-                room("Hall", #{ widgets: [ slider("S", variable("s"), #{ labels: ["a", "b"] }) ] });"#)
+                card("Hall", #{ widgets: [ slider("S", variable("s"), #{ labels: ["a", "b"] }) ] });"#)
                 .unwrap_err()
                 .contains("unknown option \"labels\"")
         );
@@ -4342,14 +4342,14 @@ mod tests {
         let set = RuleSet::compile(
             r#"
             variable("sky", #{ initial: "cloudy" });
-            room("Out", #{ widgets: [
+            card("Out", #{ widgets: [
                 image("Sky", variable("sky"), #{ size: "large", text: |n| n, warn: |v| v == "fog" }),
                 image("Fn", #{ s: variable("sky") }, |i| `weather/${i.s}`),
             ] });
             "#,
         )
         .unwrap();
-        let widgets = &set.rooms()[0].widgets;
+        let widgets = &set.cards()[0].widgets;
         assert!(
             matches!(&widgets[0].kind, WidgetKind::Image { script: false, inputs } if inputs.len() == 1)
         );
@@ -4360,7 +4360,7 @@ mod tests {
         assert_eq!(widgets[0].options.size, Some(WidgetSize::Large));
         let err = |widget: &str| {
             RuleSet::compile(&format!(
-                r#"variable("sky", #{{ initial: "x" }}); room("Out", #{{ widgets: [ {widget} ] }});"#
+                r#"variable("sky", #{{ initial: "x" }}); card("Out", #{{ widgets: [ {widget} ] }});"#
             ))
             .unwrap_err()
         };
@@ -4377,13 +4377,13 @@ mod tests {
     }
 
     #[test]
-    fn rooms_may_nest_functions_deeply() {
+    fn cards_may_nest_functions_deeply() {
         RuleSet::compile(
             r#"
             enumeration("Sky", ["fair_night", "heavysnow"]);
             variable("sky", #{ initial: "fair_night", type: "Sky" });
             fn sky(code) { code }
-            room("Outside", #{ widgets: [
+            card("Outside", #{ widgets: [
                 section("Weather", [
                     row([
                         image("Now", #{ s: variable("sky") }, |i| `weather/${i.s}`,

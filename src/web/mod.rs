@@ -66,7 +66,7 @@ pub struct Web {
     password_hash: Arc<String>,
     /// Session tokens and when they run out.
     sessions: Arc<Mutex<HashMap<String, Instant>>>,
-    /// The rooms' images (`images/` next to `smarthome.toml`).
+    /// The cards' images (`images/` next to `smarthome.toml`).
     images: Option<Arc<PathBuf>>,
 }
 
@@ -83,7 +83,7 @@ impl Web {
         })
     }
 
-    /// Serving the rooms' images from `dir`.
+    /// Serving the cards' images from `dir`.
     pub fn with_images(mut self, dir: PathBuf) -> Self {
         self.images = Some(Arc::new(dir));
         self
@@ -241,7 +241,7 @@ async fn style_css(State(web): State<Web>, headers: HeaderMap) -> Response {
     asset(&web, &headers, "text/css; charset=utf-8", STYLE_CSS)
 }
 
-/// A room's image, from the images folder. An SVG may hold scripts, so
+/// A card's image, from the images folder. An SVG may hold scripts, so
 /// it's sandboxed: opened on its own, it can't run them.
 async fn image(
     State(web): State<Web>,

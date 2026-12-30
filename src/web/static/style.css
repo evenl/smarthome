@@ -252,15 +252,15 @@ table.changes a, table.changes a:visited { color: var(--cyan); }
 svg.graph .band { fill: var(--cyan); opacity: .15; }
 svg.graph .area { touch-action: none; }
 
-/* Rooms */
-.rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; align-items: start; }
-.room .description { margin: 10px 14px 0; }
-.room h3 { margin: 12px 14px 4px; font-size: 12px; font-weight: 500; color: var(--dim); }
-.room .widgets { display: flex; flex-wrap: wrap; gap: 10px; padding: 6px 14px; }
-.room .widgets:first-of-type, .room h2 + .widgets { padding-top: 12px; }
-.room .widgets.fixed { flex-wrap: nowrap; }
-.room .widgets.fixed > .widget { flex: 1 1 0; min-width: 0; }
-.room h3.section { color: var(--cyan); font-size: 13px; font-weight: 600; margin: 14px 14px 2px; }
+/* Cards */
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; align-items: start; }
+.card .description { margin: 10px 14px 0; }
+.card h3 { margin: 12px 14px 4px; font-size: 12px; font-weight: 500; color: var(--dim); }
+.card .widgets { display: flex; flex-wrap: wrap; gap: 10px; padding: 6px 14px; }
+.card .widgets:first-of-type, .card h2 + .widgets { padding-top: 12px; }
+.card .widgets.fixed { flex-wrap: nowrap; }
+.card .widgets.fixed > .widget { flex: 1 1 0; min-width: 0; }
+.card h3.section { color: var(--cyan); font-size: 13px; font-weight: 600; margin: 14px 14px 2px; }
 .widget.size-wide { flex-basis: 100%; }
 .widget.size-small { min-width: 80px; padding: 5px 9px; }
 .widget.size-small .shown { font-size: 14px; }
@@ -281,7 +281,7 @@ svg.graph .area { touch-action: none; }
 .segmented button:last-child { border-radius: 0 5px 5px 0; }
 .segmented button.active { background: #2f6fb0; border-color: #2f6fb0; color: white; }
 .stepper { display: flex; gap: 8px; align-items: center; }
-.room-devices { margin-bottom: 8px; }
+.card-devices { margin-bottom: 8px; }
 .widget.size-small .press { padding: 4px 10px; }
 .slider { display: flex; gap: 10px; align-items: center; }
 .slider input[type=range] { flex: 1; min-width: 140px; accent-color: #2f6fb0; }

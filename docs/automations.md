@@ -20,7 +20,7 @@ All fields and helpers on one page: [script cheat sheet](scripts.md).
 - [Time of day](#time-of-day)
 - [What smarthomed is doing](#what-smarthomed-is-doing)
 - [Controlling devices](#controlling-devices)
-- [Rooms](#rooms)
+- [Cards](#cards)
 - [Names and files](#names-and-files)
 
 ## Rules
@@ -52,7 +52,7 @@ rule("Door opened while away", #{
 | `variable(name)` | A variable's value. See [Variables](#variables). |
 | `clock()` | The local time. See [Time of day](#time-of-day). |
 | `app_state()` | What smarthomed is doing. See [What smarthomed is doing](#what-smarthomed-is-doing). |
-| `button(name)` | A room's button: `true` while it is pressed. See [Rooms](#rooms). |
+| `button(name)` | A card's button: `true` while it is pressed. See [Cards](#cards). |
 
 - A rule is worked out again whenever one of its inputs changes.
 - Until every input has a value, the rule is "waiting" and keeps its
@@ -391,11 +391,12 @@ trigger("Fan button", #{
 - **By hand:** `c` on My devices sets a device's values through its mapper,
   also while paused.
 
-## Rooms
+## Cards
 
-A room gathers what you want at hand for one place: switches and choices you
-set, buttons you press, and values you watch. Rooms are shown on the Rooms
-screen of the [TUI](tui.md#rooms) and the [web page](web.md#rooms).
+A card gathers what you want at hand: switches and choices you set, buttons
+you press, and values you watch, for a place, the weather, or anything else.
+Cards are shown on the Dashboard of the [TUI](tui.md#dashboard) and the
+[web page](web.md#dashboard).
 
 ```rust
 enumeration("Mode", ["home", "away", "night"]);
@@ -403,7 +404,7 @@ variable("mode", #{ type: "Mode", initial: "home" });
 variable("guests", #{ initial: false });
 variable("level", #{ initial: 60, min: 0, max: 100, step: 10 });
 
-room("Living room", #{
+card("Living room", #{
     description: "Downstairs",
     location: "Living room",       // also list this location's devices
     widgets: [
@@ -438,13 +439,13 @@ rule("Movie light", #{
 | `image(label, input)` | the image the input's value names, e.g. a weather symbol | — |
 | `image(label, #{ inputs }, \|i\| …)` | the image a function names from its inputs | — |
 
-**Room fields:** `widgets` (a list), `location` (the name of a location in My
-devices) and `description`. A room needs widgets or a location.
+**Card fields:** `widgets` (a list), `location` (the name of a location in My
+devices) and `description`. A card needs widgets or a location.
 
 ### Layout and options
 
 ```rust
-room("Bathroom", #{
+card("Bathroom", #{
     widgets: [
         section("Climate", [
             row([
@@ -492,7 +493,7 @@ loads, naming the options it does take.
   own button, else the one of that name in another file.
 - **A display** with a function shows "—" until all its inputs have a value.
   Numbers arrive as decimals; write `${i.n.to_int()}` for a whole number.
-- **Room names** are shared by all files, ignoring case.
+- **Card names** are shared by all files, ignoring case.
 
 ### Images
 
@@ -525,7 +526,7 @@ image("Sky", #{ s: value("Weather", "symbol_code") }, |i| `weather/${i.s}`,
   number without a step, a slider on a number without `min` and `max`, an
   unknown variable or button.
 - **In the log:** using a widget is logged at `debug`, from
-  `Rooms screen · TUI pts/5` or `Rooms screen · web 192.168.86.37`.
+  `Dashboard · TUI pts/5` or `Dashboard · web 192.168.86.37`.
 
 ## Names and files
 

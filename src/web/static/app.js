@@ -163,7 +163,7 @@ function applySnapshot(s) {
   state.automations = s.automations;
   state.ruleStates = s.rule_states;
   setTriggerStates(s.trigger_states, false);
-  state.roomStates = s.room_states || [];
+  state.cardStates = s.card_states || [];
   state.variables = new Map(s.variables);
   state.controls = s.controls || {};
   state.monitors = s.monitors || [];
@@ -202,7 +202,7 @@ function applyEvent(event) {
     case "RuleStates": state.ruleStates = data; break;
     case "TriggerStates": setTriggerStates(data, true); break;
     case "Variables": state.variables = new Map(data); break;
-    case "RoomStates": state.roomStates = data; break;
+    case "CardStates": state.cardStates = data; break;
     case "Controls": state.controls = data; break;
     case "Monitors": state.monitors = data; break;
     case "MonitorStates": state.monitorStates = data; break;
@@ -1472,7 +1472,7 @@ function inputsTable(inputs, values, here) {
         : source.Variable
           ? h("a", { href: `#automations/variable/${encodeURIComponent(source.Variable)}` }, inputLabel(source, here))
           : source.Button
-            ? h("a", { href: "#rooms" }, inputLabel(source, here))
+            ? h("a", { href: "#dashboard" }, inputLabel(source, here))
             : inputLabel(source, here);
       return h("tr",
         h("td", input.name),
@@ -2707,10 +2707,10 @@ function renderHistory(deviceArg, keyArg) {
 
 // ---- Pages -------------------------------------------------------------------
 
-// ---- Rooms -------------------------------------------------------------------
+// ---- Cards -------------------------------------------------------------------
 
-function setRoomVariable(v, value) {
-  send({ SetVariable: { name: v.id, value, room: true } });
+function setCardVariable(v, value) {
+  send({ SetVariable: { name: v.id, value, dashboard: true } });
 }
 
 /** A widget's control or value, from what the daemon worked out. */
@@ -2752,7 +2752,7 @@ function widgetBody(widget, shown) {
     const input = h("input.slider", {
       type: "range", min: v.min, max: v.max, step: v.step || 1, value: current,
       oninput: () => { shownValue.textContent = text(Number(input.value)); },
-      onchange: () => { const n = Number(input.value); if (n !== current) setRoomVariable(v, n); },
+      onchange: () => { const n = Number(input.value); if (n !== current) setCardVariable(v, n); },
     });
     return h("div.slider", input, shownValue);
   }
@@ -2760,13 +2760,13 @@ function widgetBody(widget, shown) {
     return h("button.toggle", {
       class: current ? "turn-on" : null,
       title: "Switch it",
-      onclick: () => setRoomVariable(v, !current),
+      onclick: () => setCardVariable(v, !current),
     }, shown?.text ?? (current ? "on" : "off"));
   }
   if (v.enumeration) {
     return h("div.segmented", v.enumeration.values.map((value) => h("button", {
       class: value === current ? "active" : null,
-      onclick: () => { if (value !== current) setRoomVariable(v, value); },
+      onclick: () => { if (value !== current) setCardVariable(v, value); },
     }, value)));
   }
   const step = (up) => {
@@ -2774,16 +2774,16 @@ function widgetBody(widget, shown) {
     return h("button.step", {
       disabled: next === null,
       title: up ? `+${valueText(v.step)}` : `−${valueText(v.step)}`,
-      onclick: () => setRoomVariable(v, next),
+      onclick: () => setCardVariable(v, next),
     }, up ? "+" : "−");
   };
   return h("div.stepper", step(false), h("span.shown", shown?.text ?? valueText(current)), step(true));
 }
 
-function renderRoom(room) {
-  const states = state.roomStates.find((s) => s.name === room.name)?.widgets || [];
+function renderCard(card) {
+  const states = state.cardStates.find((s) => s.name === card.name)?.widgets || [];
   const tile = (i) => {
-    const w = room.widgets[i];
+    const w = card.widgets[i];
     const shown = states[i];
     const classes = [
       w.kind.Button ? "button" : null,
@@ -2794,24 +2794,24 @@ function renderRoom(room) {
       w.kind.Button ? null : h("span.label", w.label),
       widgetBody(w, shown));
   };
-  const parts = [h("h2", room.name, h("span.spacer"), h("span.dim.small", room.file))];
-  if (room.description) parts.push(h("p.description.dim", room.description));
-  for (const section of room.sections || []) {
+  const parts = [h("h2", card.name, h("span.spacer"), h("span.dim.small", card.file))];
+  if (card.description) parts.push(h("p.description.dim", card.description));
+  for (const section of card.sections || []) {
     if (section.title) parts.push(h("h3.section", section.title));
     for (const row of section.rows) {
       parts.push(h(row.fixed ? "div.widgets.fixed" : "div.widgets", row.widgets.map(tile)));
     }
   }
-  if (room.location) {
-    const place = state.locations.find((l) => l.name.toLowerCase() === room.location.toLowerCase());
+  if (card.location) {
+    const place = state.locations.find((l) => l.name.toLowerCase() === card.location.toLowerCase());
     if (!place) {
-      parts.push(h("p.description.bad", `There is no location "${room.location}"`));
+      parts.push(h("p.description.bad", `There is no location "${card.location}"`));
     } else {
       const devices = state.devices.filter((d) => d.location === place.id)
         .sort((a, b) => displayName(a).toLowerCase().localeCompare(displayName(b).toLowerCase()));
       parts.push(h("h3", `Devices in ${place.name}`));
       parts.push(devices.length
-        ? h("table.room-devices", h("tbody", devices.map((d) => {
+        ? h("table.card-devices", h("tbody", devices.map((d) => {
           const node = state.nodes.get(d.id);
           const kind = node?.recognition?.kind;
           return h("tr.row", {
@@ -2825,15 +2825,15 @@ function renderRoom(room) {
         : h("p.description.dim", "No devices"));
     }
   }
-  return h("section.panel.room", parts);
+  return h("section.panel.card", parts);
 }
 
-function renderRooms() {
-  const rooms = state.automations.rooms || [];
-  if (!rooms.length) {
-    return [h("div.empty", "No rooms yet. Add one to an automation file with room(\"Name\", #{ widgets: [ ... ] }).")];
+function renderDashboard() {
+  const cards = state.automations.cards || [];
+  if (!cards.length) {
+    return [h("div.empty", "No cards yet. Add one to an automation file with card(\"Name\", #{ widgets: [ ... ] }).")];
   }
-  return [h("div.rooms", rooms.map(renderRoom))];
+  return [h("div.cards", cards.map(renderCard))];
 }
 
 function screen() {
@@ -2872,7 +2872,7 @@ function draw() {
   }
   // Monitors only when they are on (as the TUI's menu).
   document.querySelector('header nav a[data-screen="monitors"]')?.toggleAttribute("hidden", !state.monitorsEnabled);
-  document.querySelector('header nav a[data-screen="rooms"]')?.toggleAttribute("hidden", !(state.automations?.rooms || []).length);
+  document.querySelector('header nav a[data-screen="dashboard"]')?.toggleAttribute("hidden", !(state.automations?.cards || []).length);
   document.querySelector('header nav a[data-screen="history"]')?.toggleAttribute("hidden", state.synced && !state.history);
   // Don't redraw under the user's typing or an open list, nor between
   // pressing and releasing a button (the click would be lost).
@@ -2891,7 +2891,7 @@ function draw() {
   const page = name === "config" ? () => renderConfig(arg, more)
     : name === "automations" ? renderAutomations
     : name === "monitors" ? renderMonitors
-    : name === "rooms" ? renderRooms
+    : name === "dashboard" ? renderDashboard
     : name === "history" ? () => renderHistory(arg, more)
     : renderHome;
   main.replaceChildren(...page());

@@ -1,4 +1,4 @@
-//! The Rooms screen: the rooms of the automations, and the selected room's
+//! The Dashboard: the cards of the automations, and the selected card's
 //! widgets (toggles, selectors, buttons, displays) to see and use.
 
 use ratatui::Frame;
@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, Target};
-use crate::automation::{Alarm, RoomInfo, Widget, WidgetKind, WidgetState};
+use crate::automation::{Alarm, CardInfo, Widget, WidgetKind, WidgetState};
 use crate::node::Value;
 
 /// The width of a slider's bar.
@@ -16,23 +16,23 @@ const SLIDER_WIDTH: u16 = 21;
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let [top, help] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    let [list_area, room_area] =
+    let [list_area, card_area] =
         Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(top);
 
     let items: Vec<ListItem> = app
         .automations
-        .rooms
+        .cards
         .iter()
         .map(|r| ListItem::new(r.name.clone()))
         .collect();
     let count = items.len();
     let list = List::new(items)
         .block(super::block(
-            format!(" Rooms ({count}) "),
+            format!(" Cards ({count}) "),
             !app.widgets_focused,
         ))
         .highlight_style(super::highlight(!app.widgets_focused));
-    let mut state = ListState::default().with_selected(Some(app.rooms_index));
+    let mut state = ListState::default().with_selected(Some(app.cards_index));
     f.render_stateful_widget(list, list_area, &mut state);
     super::register_rows(
         app,
@@ -40,37 +40,37 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
         0,
         state.offset(),
         count,
-        Target::Room,
+        Target::Card,
     );
 
-    if let Some(room) = app.room() {
-        draw_room(f, room_area, app, room);
+    if let Some(card) = app.card() {
+        draw_card(f, card_area, app, card);
     }
 
     let text = if app.widgets_focused {
-        "↑↓ move · Enter/Space use · ←→ choose · PgUp/PgDn slide · Tab/Esc rooms · q quit"
+        "↑↓ move · Enter/Space use · ←→ choose · PgUp/PgDn slide · Tab/Esc cards · q quit"
     } else {
-        "↑↓ room · Tab/Enter widgets · Esc menu · q quit"
+        "↑↓ card · Tab/Enter widgets · Esc menu · q quit"
     };
     super::help(f, help, text);
 }
 
-fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
-    let block = super::block(format!(" {} ", room.name), app.widgets_focused);
+fn draw_card(f: &mut Frame, area: Rect, app: &App, card: &CardInfo) {
+    let block = super::block(format!(" {} ", card.name), app.widgets_focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let state = app.room_state(&room.name);
+    let state = app.card_state(&card.name);
     let mut lines: Vec<Line> = Vec::new();
     // Where each widget was drawn: (line, x from, width), for the mouse.
     let mut places: Vec<(usize, usize, u16, u16)> = Vec::new();
     // Where each slider's bar is: (widget, line, x).
     let mut bars: Vec<(usize, usize, u16)> = Vec::new();
-    if let Some(d) = &room.description {
+    if let Some(d) = &card.description {
         lines.push(Line::from(d.clone()).dim());
         lines.push(Line::default());
     }
-    for (n, section) in room.sections.iter().enumerate() {
+    for (n, section) in card.sections.iter().enumerate() {
         // A blank line between sections.
         if n > 0 && !lines.last().is_some_and(|l| l.width() == 0) {
             lines.push(Line::default());
@@ -84,7 +84,7 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
             .iter()
             .filter(|r| !r.fixed)
             .flat_map(|r| &r.widgets)
-            .filter_map(|&i| room.widgets.get(i))
+            .filter_map(|&i| card.widgets.get(i))
             .filter(|w| !matches!(w.kind, WidgetKind::Button { .. }))
             .map(|w| w.label.chars().count())
             .max()
@@ -100,7 +100,7 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
                 let selected_here = app.widgets_focused && group.contains(&app.widget_index);
                 let mut spans = vec![Span::raw(if selected_here { "▸ " } else { "  " })];
                 for (k, &i) in group.iter().enumerate() {
-                    let Some(widget) = room.widgets.get(i) else {
+                    let Some(widget) = card.widgets.get(i) else {
                         continue;
                     };
                     if k > 0 {
@@ -161,8 +161,8 @@ fn draw_room(f: &mut Frame, area: Rect, app: &App, room: &RoomInfo) {
         }
     }
 
-    // The devices of the room's location.
-    if let Some(name) = &room.location {
+    // The devices of the card's location.
+    if let Some(name) = &card.location {
         lines.push(Line::default());
         match app
             .locations

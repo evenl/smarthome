@@ -1,4 +1,4 @@
-//! The images that rooms show: files in the `images/` folder next to
+//! The images that cards show: files in the `images/` folder next to
 //! `smarthome.toml`, named by their image widgets. The daemon looks them up,
 //! `smarthome-web` serves them.
 

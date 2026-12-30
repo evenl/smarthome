@@ -172,11 +172,11 @@
 //     when:   |i| i.t.minutes >= i.t.sunset - 30 && i.t.hour < 23,
 // });
 //
-// A room, on the Rooms screen (see docs/automations.md, "Rooms"):
+// A card, on the Dashboard (see docs/automations.md, "Cards"):
 //
 // variable("guests", #{ initial: false });
 //
-// room("Living room", #{
+// card("Living room", #{
 //     widgets: [
 //         toggle("Guests", variable("guests")),
 //         button("Movie", "movie"),

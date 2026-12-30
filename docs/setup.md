@@ -89,7 +89,7 @@ All next to the config. They are git-ignored.
 | `catalog.toml` | Optional: your own device models |
 | `battery_profiles.rhai` | Battery profiles (created on first run) |
 | `scripts/automation/` | Automation scripts (created on first run) |
-| `images/` | Images that rooms show (your own; see [Automations](automations.md#images)) |
+| `images/` | Images that cards show (your own; see [Automations](automations.md#images)) |
 | `scripts/mapper/` | Mapper scripts (created on first run) |
 | `smarthome.sock` | The daemon's socket. Only your user may connect. |
 

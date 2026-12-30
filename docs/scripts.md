@@ -9,7 +9,7 @@ on the Automations screen and logged, and its last good version keeps running.
 
 | Folder | What |
 |---|---|
-| `scripts/automation/*.rhai` | rules, triggers, variables, enumerations, rooms |
+| `scripts/automation/*.rhai` | rules, triggers, variables, enumerations, cards |
 | `scripts/mapper/*.rhai` | mappers: how to send values to a kind of device |
 
 ## Automations
@@ -26,7 +26,7 @@ What a rule or trigger reads. Declared in `inputs: #{ name: … }`, read as
 | `rule_state(name)` | `true` while that rule is on (`"file/Name"` for another file's rule if the name is ambiguous) |
 | `clock()` | the local time, to the minute (see below) |
 | `app_state()` | `"start"`, `"reload"`, `"running"` or `"stopping"` (see below) |
-| `button(name)` | a room's button: `true` for one pass when pressed (see `room` below) |
+| `button(name)` | a card's button: `true` for one pass when pressed (see `card` below) |
 
 Numbers arrive as decimals (`21.0`). An input without a value is `()`; a rule
 waits until all its inputs have one.
@@ -119,10 +119,10 @@ Values are kept in `variables.toml`. Read with `variable("name")` in
 Automations screen. `const NAME = …;` at the top of a file is a constant
 (`global::NAME` inside `fn` functions).
 
-### `room(name, #{ … })`
+### `card(name, #{ … })`
 
 ```rust
-room("Living room", #{
+card("Living room", #{
     location: "Living room",
     widgets: [
         toggle("Guests", variable("guests")),
@@ -166,7 +166,7 @@ Options, as a map after a widget's arguments, e.g.
 | `text` | `\|name\| sky(name)` | images: the TUI's text and the tooltip |
 | `warn`, `alert` | `\|v\| v > 60` | all but buttons: yellow / red |
 
-Room names are shared by all files; a room needs widgets or a location.
+Card names are shared by all files; a card needs widgets or a location.
 
 ### Helpers
 

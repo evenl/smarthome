@@ -8,7 +8,7 @@ connects as soon as it starts.
 - [Main menu and notifications](#main-menu-and-notifications)
 - [Configuration](#configuration)
 - [Monitors](#monitors)
-- [Rooms](#rooms)
+- [Dashboard](#dashboard)
 - [Automations](#automations)
 - [History](#history)
 
@@ -30,8 +30,8 @@ connects as soon as it starts.
 
 ## Main menu and notifications
 
-The menu has Configuration, Monitors (when they are on), Rooms (when there
-are rooms), Automations and Quit.
+The menu has Configuration, Monitors (when they are on), Dashboard (when
+there are cards), Automations and Quit.
 Below it, the **Notifications** panel lists what needs your attention, newest
 first.
 
@@ -156,21 +156,21 @@ Monitors without a level or threshold stay last when sorting.
 | Silent, and its level | `↑↓` steps through 1h, 6h, 12h, 1d, 2d, 7d and off, or type e.g. `1d12h` |
 | Text | type it; `{value}` is replaced by the value |
 
-## Rooms
+## Dashboard
 
-The rooms of the automation files on the left; the selected room's widgets on
-the right, and below them the devices of its location. How to make rooms:
-[Automations](automations.md#rooms).
+The cards of the automation files on the left; the selected card's widgets on
+the right, and below them the devices of its location. How to make cards:
+[Automations](automations.md#cards).
 
 | Key | |
 |---|---|
-| `↑↓` | Choose a room |
+| `↑↓` | Choose a card |
 | `Tab` / `Enter` / `→` | Into the widgets |
 | `↑↓` | Choose a widget |
 | `Enter` / `Space` | Switch a toggle, press a button, a selector's next value (or click the widget) |
 | `←→`, `-`/`+` | A selector's previous or next value; a slider a step |
 | `PgUp` / `PgDn` | A slider a tenth of its range (or click on its bar) |
-| `Tab` / `Esc` | Back to the rooms |
+| `Tab` / `Esc` | Back to the cards |
 
 A selector of an enumeration lists all its values, the current one marked. A
 display shows its value, or `—` until it has one, or its error in red. An
