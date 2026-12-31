@@ -47,6 +47,10 @@ Shown when monitors are on. See [Devices](devices.md#monitors).
 
 Shown when there are cards. See [Automations](automations.md#cards).
 
+- The cards placed as `dashboard(...)` says: in rows and columns, or as many
+  side by side as fit
+  ([Automations](automations.md#the-dashboard-layout)). On a phone, one
+  column.
 - Every card, with its widgets as tiles: a switch for a toggle, a
   button per value for an enumeration's selector, −/+ for a number's, a
   slider, a button, the displays' values and the images.

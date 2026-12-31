@@ -23,7 +23,7 @@ use crate::node::{Node, Property, Value};
 use crate::store::{Location, LocationId, SavedDevice};
 
 /// Bumped when messages change incompatibly.
-pub const VERSION: u32 = 40;
+pub const VERSION: u32 = 41;
 
 /// A data source's connection (e.g. to the MQTT broker).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +241,9 @@ pub struct Automations {
     /// The cards of all files, likewise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<CardInfo>,
+    /// Where the cards go on the Dashboard, by index into `cards`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dashboard: Vec<crate::automation::DashItem>,
     /// The `.rhai` files of the folder, by name, with their problems.
     #[serde(default)]
     pub files: Vec<AutomationFile>,
@@ -342,7 +345,7 @@ pub enum Event {
     /// The notifications changed.
     Notifications(Vec<Notification>),
     /// The automations file changed.
-    Automations(Automations),
+    Automations(Box<Automations>),
     /// The states of the rules changed (in the order of the rules).
     RuleStates(Vec<RuleState>),
     /// The states of the triggers changed (in the order of the triggers).

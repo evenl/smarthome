@@ -811,7 +811,7 @@ impl Hub {
             self.log(Level::Error, "Mappers", e, false);
         }
         self.mapper_errors = errors;
-        self.emit(Event::Automations(self.automations.clone()));
+        self.emit(Event::Automations(Box::new(self.automations.clone())));
         self.update_controls();
     }
 
@@ -931,7 +931,7 @@ impl Hub {
             .into());
         }
         self.automations.paused = paused;
-        self.emit(Event::Automations(self.automations.clone()));
+        self.emit(Event::Automations(Box::new(self.automations.clone())));
         let text = if paused {
             "Automations paused: commands to devices aren't sent"
         } else {
@@ -1332,7 +1332,7 @@ impl Hub {
                 if self.automations.error.as_ref() != Some(&error) {
                     self.log(Level::Error, "Automations", error.clone(), false);
                     self.automations.error = Some(error);
-                    self.emit(Event::Automations(self.automations.clone()));
+                    self.emit(Event::Automations(Box::new(self.automations.clone())));
                 }
                 return;
             }
@@ -1449,6 +1449,7 @@ impl Hub {
         self.automations.triggers = set.trigger_infos();
         self.automations.variables = set.variables().to_vec();
         self.automations.cards = set.cards().to_vec();
+        self.automations.dashboard = set.dashboard().to_vec();
         // Variables keep their value (or the saved one) if it still fits.
         let variables: Vec<(String, Value)> = set
             .variables()
@@ -1469,7 +1470,7 @@ impl Hub {
             self.variables = variables;
             self.emit(Event::Variables(self.variables.clone()));
         }
-        self.emit(Event::Automations(self.automations.clone()));
+        self.emit(Event::Automations(Box::new(self.automations.clone())));
         self.update_rules(true);
     }
 
@@ -1895,7 +1896,7 @@ impl Hub {
         eprintln!("{error}");
         self.log(Level::Error, "Automations", error.clone(), false);
         self.automations.error = Some(error);
-        self.emit(Event::Automations(self.automations.clone()));
+        self.emit(Event::Automations(Box::new(self.automations.clone())));
     }
 
     /// One pass over the rules; true if rules set variables (so the rules

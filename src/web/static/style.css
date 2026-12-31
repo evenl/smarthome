@@ -253,6 +253,13 @@ svg.graph .band { fill: var(--cyan); opacity: .15; }
 svg.graph .area { touch-action: none; }
 
 /* Cards */
+.dashboard { display: flex; flex-direction: column; gap: 14px; }
+.dash-row { display: flex; gap: 14px; align-items: flex-start; }
+.dash-row > * { flex: 1 1 0; min-width: 0; }
+.dash-column { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+@media (max-width: 800px) {
+  .dash-row { flex-direction: column; align-items: stretch; }
+}
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; align-items: start; }
 .card .description { margin: 10px 14px 0; }
 .card h3 { margin: 12px 14px 4px; font-size: 12px; font-weight: 500; color: var(--dim); }

@@ -591,6 +591,112 @@ pub struct CardInfo {
     pub sections: Vec<Section>,
 }
 
+/// Where the cards go on the Dashboard, by index into the cards (which are
+/// in reading order: rows left to right, columns top to bottom).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DashItem {
+    Card(usize),
+    /// Side by side, sharing the width.
+    Row(Vec<DashItem>),
+    /// One above the other.
+    Column(Vec<DashItem>),
+    /// As many side by side as fit, then on: cards named loose in
+    /// `dashboard(...)`, and the cards it doesn't name.
+    Flow(Vec<usize>),
+}
+
+/// `dashboard(...)`, `row(...)` and `column(...)` as written: card names.
+#[derive(Clone, Debug)]
+enum DashDecl {
+    Name(String),
+    Row(Vec<DashDecl>),
+    Column(Vec<DashDecl>),
+}
+
+/// The card names, rows and columns of a `dashboard`, `row` or `column`
+/// list; `None` when it holds none of them (widgets: a card's row).
+fn dash_items(what: &str, list: &Array) -> Result<Option<Vec<DashDecl>>, String> {
+    let mut items = Vec::new();
+    for d in list {
+        if let Ok(name) = d.clone().into_string() {
+            items.push(DashDecl::Name(name.trim().to_string()));
+        } else if let Some(decl) = d.clone().try_cast::<DashDecl>() {
+            items.push(decl);
+        } else if items.is_empty() {
+            return Ok(None);
+        } else {
+            return Err(format!(
+                "{what}: on the Dashboard, a row holds card names and column(...) or row(...) \
+                 of them, not {}",
+                d.type_name()
+            ));
+        }
+    }
+    Ok(Some(items))
+}
+
+/// The Dashboard from `dashboard(...)` (or none): where each card goes,
+/// by index into the cards in reading order, and that order (as indices
+/// into `cards`). Cards it doesn't name come last, in file order.
+fn lay_out(
+    decls: Option<&[DashDecl]>,
+    cards: &[CardInfo],
+) -> Result<(Vec<DashItem>, Vec<usize>), String> {
+    let mut reading: Vec<usize> = Vec::new();
+    fn place(
+        decl: &DashDecl,
+        cards: &[CardInfo],
+        reading: &mut Vec<usize>,
+    ) -> Result<DashItem, String> {
+        match decl {
+            DashDecl::Name(name) => {
+                let i = cards
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| format!("there is no card \"{name}\""))?;
+                if reading.contains(&i) {
+                    return Err(format!("the card \"{}\" is named twice", cards[i].name));
+                }
+                reading.push(i);
+                Ok(DashItem::Card(reading.len() - 1))
+            }
+            DashDecl::Row(items) => Ok(DashItem::Row(
+                items
+                    .iter()
+                    .map(|d| place(d, cards, reading))
+                    .collect::<Result<_, _>>()?,
+            )),
+            DashDecl::Column(items) => Ok(DashItem::Column(
+                items
+                    .iter()
+                    .map(|d| place(d, cards, reading))
+                    .collect::<Result<_, _>>()?,
+            )),
+        }
+    }
+    let mut layout: Vec<DashItem> = Vec::new();
+    for decl in decls.unwrap_or_default() {
+        let item = place(decl, cards, &mut reading)?;
+        // Loose names flow together.
+        match (item, layout.last_mut()) {
+            (DashItem::Card(i), Some(DashItem::Flow(flow))) => flow.push(i),
+            (DashItem::Card(i), _) => layout.push(DashItem::Flow(vec![i])),
+            (item, _) => layout.push(item),
+        }
+    }
+    let rest: Vec<usize> = (0..cards.len()).filter(|i| !reading.contains(i)).collect();
+    if !rest.is_empty() {
+        let start = reading.len();
+        reading.extend(&rest);
+        let placed = (start..reading.len()).collect::<Vec<_>>();
+        match layout.last_mut() {
+            Some(DashItem::Flow(flow)) => flow.extend(placed),
+            _ => layout.push(DashItem::Flow(placed)),
+        }
+    }
+    Ok((layout, reading))
+}
+
 /// A part of a card, under its title if it has one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Section {
@@ -892,6 +998,10 @@ fn layout_items(what: &str, list: Array, rows: bool) -> Result<Vec<LayoutItem>, 
                     return Err(format!("{what}: a section can only be in a card's widgets"));
                 }
             }
+        } else if d.is::<DashDecl>() {
+            return Err(format!(
+                "{what}: card names and column(...) belong in dashboard(...), not in a card"
+            ));
         } else {
             return Err(format!(
                 "{what}: a widget should be toggle(...), selector(...), slider(...), button(...), display(...) or image(...), not {}",
@@ -1073,6 +1183,8 @@ struct Calls {
     variables: Vec<(String, Map)>,
     enumerations: Vec<(String, Array, Map)>,
     cards: Vec<(String, Map)>,
+    /// Each `dashboard(...)` of the file.
+    dashboards: Vec<Vec<DashDecl>>,
 }
 
 type Found = Arc<Mutex<Calls>>;
@@ -1087,6 +1199,8 @@ pub struct FileRules {
     variables: Vec<VarDecl>,
     enumerations: Vec<EnumDecl>,
     cards: Vec<Card>,
+    /// Its `dashboard(...)`, if it has one.
+    dashboard: Option<Vec<DashDecl>>,
 }
 
 impl std::fmt::Debug for FileRules {
@@ -1169,6 +1283,31 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
                 .map_err(|_| "rules are locked")?
                 .enumerations
                 .push((name.to_string(), values, fields));
+            Ok(())
+        },
+    );
+    let calls = found.clone();
+    engine.register_fn(
+        "dashboard",
+        move |list: Array| -> Result<(), Box<rhai::EvalAltResult>> {
+            let what = "dashboard(...)";
+            let items = match dash_items(what, &list)? {
+                Some(items) if !items.is_empty() => items,
+                Some(_) => return Err(format!("{what}: give it card names").into()),
+                None => {
+                    return Err(format!(
+                        "{what}: it holds card names, and row(...) and column(...) of them, \
+                         not {}",
+                        list[0].type_name()
+                    )
+                    .into());
+                }
+            };
+            calls
+                .lock()
+                .map_err(|_| "rules are locked")?
+                .dashboards
+                .push(items);
             Ok(())
         },
     );
@@ -1353,9 +1492,16 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
             Ok(image_fn(l, i, f)?.with(o)?)
         },
     );
-    engine.register_fn("row", |widgets: Array| -> Out<LayoutDecl> {
-        let items = layout_items("row(...)", widgets, false)?;
-        Ok(LayoutDecl::Row(
+    engine.register_type_with_name::<DashDecl>("Dashboard layout");
+    // A row of widgets in a card, or of cards on the Dashboard.
+    engine.register_fn("row", |list: Array| -> Out<Dynamic> {
+        if let Some(cards) = dash_items("row(...)", &list)?
+            && !cards.is_empty()
+        {
+            return Ok(Dynamic::from(DashDecl::Row(cards)));
+        }
+        let items = layout_items("row(...)", list, false)?;
+        Ok(Dynamic::from(LayoutDecl::Row(
             items
                 .into_iter()
                 .filter_map(|i| match i {
@@ -1363,7 +1509,19 @@ fn engine(found: Found, file: &str, text: Arc<str>) -> Engine {
                     LayoutItem::Row(_) => None,
                 })
                 .collect(),
-        ))
+        )))
+    });
+    engine.register_fn("column", |list: Array| -> Out<DashDecl> {
+        match dash_items("column(...)", &list)? {
+            Some(cards) if !cards.is_empty() => Ok(DashDecl::Column(cards)),
+            Some(_) => Err("column(...): give it card names".into()),
+            None => Err(format!(
+                "column(...): it holds card names, and row(...) of them, for dashboard(...), \
+                 not {}",
+                list[0].type_name()
+            )
+            .into()),
+        }
     });
     engine.register_fn(
         "section",
@@ -1694,6 +1852,10 @@ impl FileRules {
             }
             cards.push(card);
         }
+        if found.dashboards.len() > 1 {
+            return Err("dashboard(...) is written twice; write it once".into());
+        }
+        let dashboard = found.dashboards.into_iter().next();
         Ok(Self {
             name: name.to_string(),
             engine,
@@ -1703,6 +1865,7 @@ impl FileRules {
             variables,
             enumerations,
             cards,
+            dashboard,
         })
     }
 
@@ -2417,6 +2580,8 @@ pub struct RuleSet {
     cards: Vec<(usize, usize)>,
     /// ...and with its variables, buttons and rules resolved.
     card_infos: Vec<CardInfo>,
+    /// Where the cards go on the Dashboard.
+    dashboard: Vec<DashItem>,
     /// Indices into `infos`, each rule after the rules it uses.
     order: Vec<usize>,
     /// Global variables first, then each file's own.
@@ -2660,6 +2825,7 @@ impl RuleSet {
         let mut global_types: HashMap<String, (usize, Enumeration)> = HashMap::new();
         let mut global_vars: HashMap<String, usize> = HashMap::new();
         let mut card_names: HashMap<String, usize> = HashMap::new();
+        let mut dashboard_file: Option<usize> = None;
         for (f, file) in files.iter().enumerate() {
             let clash = |what: &str, name: &str, other: usize| {
                 Err(vec![(
@@ -2684,6 +2850,18 @@ impl RuleSet {
             }
             for r in &file.cards {
                 card_names.insert(r.info.name.to_lowercase(), f);
+            }
+            if file.dashboard.is_some() {
+                if let Some(other) = dashboard_file {
+                    return Err(vec![(
+                        f,
+                        format!(
+                            "dashboard(...) is also written in {}; write it once",
+                            files[other].name
+                        ),
+                    )]);
+                }
+                dashboard_file = Some(f);
             }
             for e in file.enumerations.iter().filter(|e| e.global) {
                 global_types.insert(e.enumeration.name.clone(), (f, e.enumeration.clone()));
@@ -3036,6 +3214,12 @@ impl RuleSet {
         if !failed.is_empty() {
             return Err(failed);
         }
+        let decls = dashboard_file.and_then(|f| files[f].dashboard.as_deref());
+        let (dashboard, reading) = lay_out(decls, &card_infos)
+            .map_err(|e| vec![(dashboard_file.unwrap_or(0), format!("dashboard(...): {e}"))])?;
+        // The cards in reading order, so the TUI's list follows it.
+        let cards: Vec<(usize, usize)> = reading.iter().map(|&i| cards[i]).collect();
+        let card_infos: Vec<CardInfo> = reading.iter().map(|&i| card_infos[i].clone()).collect();
         let order = sort(&infos).map_err(|cycle| {
             let names: Vec<&str> = cycle.iter().map(|&i| infos[i].name.as_str()).collect();
             let message = format!("The rules use each other in a loop: {}", names.join(" → "));
@@ -3052,6 +3236,7 @@ impl RuleSet {
             trigger_infos,
             cards,
             card_infos,
+            dashboard,
             order,
             variables,
             home: None,
@@ -3141,6 +3326,11 @@ impl RuleSet {
     /// The cards (all files, in file order), for the frontends.
     pub fn cards(&self) -> &[CardInfo] {
         &self.card_infos
+    }
+
+    /// Where the cards go on the Dashboard (by index into [`Self::cards`]).
+    pub fn dashboard(&self) -> &[DashItem] {
+        &self.dashboard
     }
 
     /// The text display `widget` of card `card` works out from its input
@@ -4396,5 +4586,93 @@ mod tests {
             "#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_dashboard_lays_out_the_cards_of_all_files() {
+        let cards = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!(r#"card("{n}", #{{ location: "{n}" }});"#))
+                .collect::<String>()
+        };
+        let a = cards(&["A1", "A2"]);
+        let b = cards(&["B1", "B2", "B3"]);
+        // Without a dashboard: file order, flowing.
+        let (set, errors) = RuleSet::compile_files(&[("a.rhai", &a), ("b.rhai", &b)]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let names = |set: &RuleSet| {
+            set.cards()
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&set), ["A1", "A2", "B1", "B2", "B3"]);
+        assert_eq!(set.dashboard(), [DashItem::Flow(vec![0, 1, 2, 3, 4])]);
+
+        let dash = r#"dashboard([
+            row(["b2", column(["A2", row(["B1", "a1"])])]),
+            "B3",
+        ]);"#;
+        let (set, errors) =
+            RuleSet::compile_files(&[("a.rhai", &a), ("b.rhai", &b), ("dashboard.rhai", dash)]);
+        assert!(errors.is_empty(), "{errors:?}");
+        // Reading order: rows left to right, columns top to bottom.
+        assert_eq!(names(&set), ["B2", "A2", "B1", "A1", "B3"]);
+        use DashItem::*;
+        assert_eq!(
+            set.dashboard(),
+            [
+                Row(vec![
+                    Card(0),
+                    Column(vec![Card(1), Row(vec![Card(2), Card(3)])])
+                ]),
+                Flow(vec![4]),
+            ]
+        );
+        // Cards it doesn't name come last, flowing.
+        let (set, _) = RuleSet::compile_files(&[
+            ("a.rhai", &a),
+            ("b.rhai", &b),
+            ("dashboard.rhai", r#"dashboard([ row(["B3", "A1"]) ]);"#),
+        ]);
+        assert_eq!(names(&set), ["B3", "A1", "A2", "B1", "B2"]);
+        assert_eq!(
+            set.dashboard(),
+            [Row(vec![Card(0), Card(1)]), Flow(vec![2, 3, 4])]
+        );
+
+        let refused = |dash: &str| {
+            let (set, errors) =
+                RuleSet::compile_files(&[("a.rhai", &a), ("b.rhai", &b), ("d.rhai", dash)]);
+            assert_eq!(names(&set).len(), 5, "the cards stay");
+            errors
+                .into_iter()
+                .find(|(f, _)| f == "d.rhai")
+                .map(|(_, e)| e)
+                .unwrap()
+        };
+        assert!(refused(r#"dashboard(["A1", "Nope"]);"#).contains("there is no card \"Nope\""));
+        assert!(refused(r#"dashboard([row(["A1"]), "a1"]);"#).contains("\"A1\" is named twice"));
+        assert!(refused(r#"dashboard(["A1"]); dashboard(["A2"]);"#).contains("written twice"));
+        assert!(refused(r#"dashboard([]);"#).contains("give it card names"));
+        assert!(
+            refused(r#"dashboard([toggle("x", variable("v"))]);"#).contains("holds card names")
+        );
+        assert!(refused(r#"dashboard([column([])]);"#).contains("column(...): give it card names"));
+        assert!(
+            refused(r#"card("C", #{ widgets: [ row(["A1"]) ] });"#)
+                .contains("belong in dashboard(...), not in a card")
+        );
+        let (_, errors) = RuleSet::compile_files(&[
+            ("a.rhai", &format!(r#"{a} dashboard(["A1"]);"#)),
+            ("b.rhai", &format!(r#"{b} dashboard(["B1"]);"#)),
+        ]);
+        assert!(
+            errors[0]
+                .1
+                .contains("dashboard(...) is also written in a.rhai"),
+            "{errors:?}"
+        );
     }
 }

@@ -168,6 +168,20 @@ Options, as a map after a widget's arguments, e.g.
 
 Card names are shared by all files; a card needs widgets or a location.
 
+### `dashboard([ … ])`
+
+Where the cards go on the Dashboard, once in all files:
+
+```rust
+dashboard([
+    row(["Weather", column(["Hall", "Bathroom"])]),   // side by side; one above the other
+    "Garage", "Office",                                // loose: as many side by side as fit
+]);
+```
+
+Cards it doesn't name come last, in file order. On a phone, and in the TUI's
+list, the cards go in reading order.
+
 ### Helpers
 
 | Helper | Use |

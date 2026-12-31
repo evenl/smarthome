@@ -2833,7 +2833,19 @@ function renderDashboard() {
   if (!cards.length) {
     return [h("div.empty", "No cards yet. Add one to an automation file with card(\"Name\", #{ widgets: [ ... ] }).")];
   }
-  return [h("div.cards", cards.map(renderCard))];
+  const layout = state.automations.dashboard?.length
+    ? state.automations.dashboard
+    : [{ Flow: cards.map((_, i) => i) }];
+  // dashboard(...): rows side by side, columns one above the other, and
+  // loose cards as many on a line as fit.
+  const place = (item) => {
+    if (item.Card !== undefined) return cards[item.Card] ? renderCard(cards[item.Card]) : null;
+    if (item.Row) return h("div.dash-row", item.Row.map(place));
+    if (item.Column) return h("div.dash-column", item.Column.map(place));
+    if (item.Flow) return h("div.cards", item.Flow.map((i) => cards[i]).filter(Boolean).map(renderCard));
+    return null;
+  };
+  return [h("div.dashboard", layout.map(place))];
 }
 
 function screen() {

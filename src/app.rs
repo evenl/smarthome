@@ -1058,7 +1058,7 @@ impl App {
             Event::BatteryProfiles(profiles) => self.battery_profiles = profiles,
             Event::MonitorStates(levels) => self.monitor_states = levels,
             Event::Notifications(notifications) => self.notifications = notifications,
-            Event::Automations(automations) => self.automations = automations,
+            Event::Automations(automations) => self.automations = *automations,
             Event::RuleStates(states) => self.rule_states = states,
             Event::TriggerStates(states) => {
                 for state in &states {

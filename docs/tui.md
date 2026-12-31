@@ -158,7 +158,8 @@ Monitors without a level or threshold stay last when sorting.
 
 ## Dashboard
 
-The cards of the automation files on the left; the selected card's widgets on
+The cards on the left, in the Dashboard layout's reading order
+([Automations](automations.md#the-dashboard-layout)); the selected card's widgets on
 the right, and below them the devices of its location. How to make cards:
 [Automations](automations.md#cards).
 

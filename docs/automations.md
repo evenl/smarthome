@@ -494,6 +494,12 @@ loads, naming the options it does take.
 - **A display** with a function shows "—" until all its inputs have a value.
   Numbers arrive as decimals; write `${i.n.to_int()}` for a whole number.
 - **Card names** are shared by all files, ignoring case.
+- **Mistakes** are refused when the file is loaded, like other mistakes: a
+  toggle on a variable that isn't true/false, a selector on a text or a
+  number without a step, a slider on a number without `min` and `max`, an
+  unknown variable or button.
+- **In the log:** using a widget is logged at `debug`, from
+  `Dashboard · TUI pts/5` or `Dashboard · web 192.168.86.37`.
 
 ### Images
 
@@ -521,12 +527,39 @@ image("Sky", #{ s: value("Weather", "symbol_code") }, |i| `weather/${i.s}`,
   as a warning, and again if it comes back after being fixed.
 - **Names** use letters, digits, `_`, `-` and `.`, with at most one folder.
   Only files in `images/` can be shown, and only after logging in.
-- **Mistakes** are refused when the file is loaded, like other mistakes: a
-  toggle on a variable that isn't true/false, a selector on a text or a
-  number without a step, a slider on a number without `min` and `max`, an
-  unknown variable or button.
-- **In the log:** using a widget is logged at `debug`, from
-  `Dashboard · TUI pts/5` or `Dashboard · web 192.168.86.37`.
+
+### The Dashboard layout
+
+Without a layout, the cards come in file order (files by name), as many side
+by side as fit. `dashboard(...)` places them, best in a file of its own,
+e.g. `dashboard.rhai`:
+
+```rust
+dashboard([
+    row(["Weather", column(["Hall", "Bathroom"])]),
+    row(["Garage"]),
+    "Office", "Kitchen",
+]);
+```
+
+| | |
+|---|---|
+| `row([ … ])` | Cards side by side, sharing the width, lined up at the top. |
+| `column([ … ])` | Cards one above the other. |
+| a card's name | In a row or column, that card. Loose in the list, cards flow: as many side by side as fit. |
+
+- **Rows and columns** hold card names, and each other, as deep as you
+  like. Above: Weather on the left, Hall above Bathroom on the right, then
+  Garage across the whole width, then Office and Kitchen side by side.
+- **Cards it doesn't name** come last, in file order, flowing. A new card
+  shows up without changing the layout.
+- **On a narrow screen** (a phone) the cards go in one column, in reading
+  order: a row left to right, a column top to bottom.
+- **The TUI** lists the cards in the same reading order.
+- **Mistakes** are refused when the file loads: an unknown card, a card
+  named twice, or a second `dashboard(...)`, in the same file or another.
+  `row(...)` in a card holds widgets; in `dashboard(...)` it holds card
+  names. The two can't be mixed.
 
 ## Names and files
 
