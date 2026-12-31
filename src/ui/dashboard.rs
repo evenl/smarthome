@@ -23,7 +23,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
         .automations
         .cards
         .iter()
-        .map(|r| ListItem::new(r.name.clone()))
+        .map(|r| ListItem::new(r.title.clone()))
         .collect();
     let count = items.len();
     let list = List::new(items)
@@ -56,11 +56,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_card(f: &mut Frame, area: Rect, app: &App, card: &CardInfo) {
-    let block = super::block(format!(" {} ", card.name), app.widgets_focused);
+    let block = super::block(format!(" {} ", card.title), app.widgets_focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let state = app.card_state(&card.name);
+    let state = app.card_state(&card.id);
     let mut lines: Vec<Line> = Vec::new();
     // Where each widget was drawn: (line, x from, width), for the mouse.
     let mut places: Vec<(usize, usize, u16, u16)> = Vec::new();

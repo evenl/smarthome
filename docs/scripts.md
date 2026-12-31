@@ -119,10 +119,11 @@ Values are kept in `variables.toml`. Read with `variable("name")` in
 Automations screen. `const NAME = …;` at the top of a file is a constant
 (`global::NAME` inside `fn` functions).
 
-### `card(name, #{ … })`
+### `card(id, #{ … })`
 
 ```rust
-card("Living room", #{
+card("living", #{
+    title: "Living room",
     location: "Living room",
     widgets: [
         toggle("Guests", variable("guests")),
@@ -136,9 +137,10 @@ card("Living room", #{
 
 | Field | Takes | |
 |---|---|---|
+| `title` | `"Living room"` | shown on the Dashboard (else the ID); needn't be unique |
 | `widgets` | `[ toggle(…), … ]` | the widgets, in order |
 | `location` | `"Name"` | also list that location's devices |
-| `description` | `"text"` | shown under the name |
+| `description` | `"text"` | shown under the title |
 
 | Widget | |
 |---|---|
@@ -166,7 +168,8 @@ Options, as a map after a widget's arguments, e.g.
 | `text` | `\|name\| sky(name)` | images: the TUI's text and the tooltip |
 | `warn`, `alert` | `\|v\| v > 60` | all but buttons: yellow / red |
 
-Card names are shared by all files; a card needs widgets or a location.
+The ID: letters, digits, `_`, `-`, unique in all files (ignoring case). A
+card needs widgets or a location.
 
 ### `dashboard([ … ])`
 
@@ -174,8 +177,8 @@ Where the cards go on the Dashboard, once in all files:
 
 ```rust
 dashboard([
-    row(["Weather", column(["Hall", "Bathroom"])]),   // side by side; one above the other
-    "Garage", "Office",                                // loose: as many side by side as fit
+    row(["weather", column(["hall", "bathroom"])]),   // side by side; one above the other
+    "garage", "office",                                // loose: as many side by side as fit
 ]);
 ```
 

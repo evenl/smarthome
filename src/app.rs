@@ -1744,8 +1744,8 @@ impl App {
     }
 
     /// ...and what its widgets show.
-    pub fn card_state(&self, name: &str) -> Option<&crate::automation::CardState> {
-        self.card_states.iter().find(|s| s.name == name)
+    pub fn card_state(&self, id: &str) -> Option<&crate::automation::CardState> {
+        self.card_states.iter().find(|s| s.id == id)
     }
 
     pub fn variable_info(&self, id: &str) -> Option<&crate::automation::VariableInfo> {

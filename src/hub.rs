@@ -1527,7 +1527,7 @@ impl Hub {
                 r.widgets
                     .iter()
                     .find(|w| matches!(&w.kind, WidgetKind::Button { button } if button == id))
-                    .map(|w| (r.name.clone(), w.label.clone()))
+                    .map(|w| (r.title.clone(), w.label.clone()))
             })
             .ok_or_else(|| format!("There is no button \"{id}\""))?;
         let source = self.by_hand("Dashboard");
@@ -1785,7 +1785,7 @@ impl Hub {
                 })
                 .collect();
             states.push(CardState {
-                name: card.name.clone(),
+                id: card.id.clone(),
                 widgets,
             });
         }
@@ -1804,7 +1804,7 @@ impl Hub {
                 if let (WidgetKind::Image { .. }, Some(e)) = (&widget.kind, &shown.error) {
                     errors.insert((
                         card.file.clone(),
-                        format!("card \"{}\": image \"{}\": {e}", card.name, widget.label),
+                        format!("card \"{}\": image \"{}\": {e}", card.id, widget.label),
                     ));
                 }
             }
@@ -7118,7 +7118,7 @@ pub(crate) mod tests {
                 .map(|w| w.text.clone().or(w.error.clone()).unwrap_or_default())
                 .collect()
         };
-        assert_eq!(h.automations.cards[0].name, "Hall");
+        assert_eq!(h.automations.cards[0].id, "Hall");
         let shown = texts(&h);
         assert_eq!(shown[..3], ["off", "home", ""]);
         assert_eq!(shown[4..6], ["off", "home, pressed 0.0"]);

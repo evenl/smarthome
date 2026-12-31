@@ -2781,7 +2781,7 @@ function widgetBody(widget, shown) {
 }
 
 function renderCard(card) {
-  const states = state.cardStates.find((s) => s.name === card.name)?.widgets || [];
+  const states = state.cardStates.find((s) => s.id === card.id)?.widgets || [];
   const tile = (i) => {
     const w = card.widgets[i];
     const shown = states[i];
@@ -2794,7 +2794,7 @@ function renderCard(card) {
       w.kind.Button ? null : h("span.label", w.label),
       widgetBody(w, shown));
   };
-  const parts = [h("h2", card.name, h("span.spacer"), h("span.dim.small", card.file))];
+  const parts = [h("h2", card.title, h("span.spacer"), h("span.dim.small", `${card.file} · ${card.id}`))];
   if (card.description) parts.push(h("p.description.dim", card.description));
   for (const section of card.sections || []) {
     if (section.title) parts.push(h("h3.section", section.title));

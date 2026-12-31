@@ -573,8 +573,11 @@ pub struct AutomationFile {
 /// A card: widgets to see and change things, on the Dashboard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardInfo {
-    /// Unique among all files (ignoring case).
-    pub name: String,
+    /// What `dashboard(...)` and the messages call it: letters, digits, `_`
+    /// and `-`, unique among all files (ignoring case).
+    pub id: String,
+    /// What the frontends show: its `title`, else its ID.
+    pub title: String,
     /// The file it is defined in.
     pub file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,7 +608,32 @@ pub enum DashItem {
     Flow(Vec<usize>),
 }
 
-/// `dashboard(...)`, `row(...)` and `column(...)` as written: card names.
+/// An ID like `text`, for messages: lower case, letters and digits, with
+/// `_` for the rest (e.g. "Bad i første etg" → "bad_i_forste_etg").
+fn suggested_id(text: &str) -> String {
+    let mut id = String::new();
+    for c in text.trim().chars().flat_map(char::to_lowercase) {
+        let plain = match c {
+            'æ' | 'ä' => "ae",
+            'ø' | 'ö' => "o",
+            'å' | 'à' | 'á' | 'â' => "a",
+            'é' | 'è' | 'ê' | 'ë' => "e",
+            'ü' | 'ú' => "u",
+            _ => "",
+        };
+        if c.is_ascii_alphanumeric() {
+            id.push(c);
+        } else if !plain.is_empty() {
+            id.push_str(plain);
+        } else if !id.ends_with('_') {
+            id.push('_');
+        }
+    }
+    let id = id.trim_matches('_').to_string();
+    if id.is_empty() { "card".into() } else { id }
+}
+
+/// `dashboard(...)`, `row(...)` and `column(...)` as written: card IDs.
 #[derive(Clone, Debug)]
 enum DashDecl {
     Name(String),
@@ -652,10 +680,10 @@ fn lay_out(
             DashDecl::Name(name) => {
                 let i = cards
                     .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                    .position(|c| c.id.eq_ignore_ascii_case(name))
                     .ok_or_else(|| format!("there is no card \"{name}\""))?;
                 if reading.contains(&i) {
-                    return Err(format!("the card \"{}\" is named twice", cards[i].name));
+                    return Err(format!("the card \"{}\" is named twice", cards[i].id));
                 }
                 reading.push(i);
                 Ok(DashItem::Card(reading.len() - 1))
@@ -819,7 +847,8 @@ pub struct WidgetState {
 /// The state of a card's widgets, in the order of [`CardInfo::widgets`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardState {
-    pub name: String,
+    /// The card's ID.
+    pub id: String,
     pub widgets: Vec<WidgetState>,
 }
 
@@ -1846,9 +1875,12 @@ impl FileRules {
             card.info.file = name.to_string();
             if cards
                 .iter()
-                .any(|r| r.info.name.eq_ignore_ascii_case(&card.info.name))
+                .any(|r| r.info.id.eq_ignore_ascii_case(&card.info.id))
             {
-                return Err(format!("There are two cards named \"{}\"", card.info.name));
+                return Err(format!(
+                    "There are two cards with the ID \"{}\"",
+                    card.info.id
+                ));
             }
             cards.push(card);
         }
@@ -1875,7 +1907,17 @@ impl FileRules {
 
     fn check_card(name: &str, fields: Map) -> Result<Card, String> {
         if name.is_empty() {
-            return Err("A card has no name".into());
+            return Err("A card has no ID".into());
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Err(format!(
+                "Card \"{name}\": an ID uses letters, digits, _ and -; give it a title for \
+                 the rest, e.g. card(\"{}\", #{{ title: \"{name}\", ... }})",
+                suggested_id(name)
+            ));
         }
         let what = format!("Card \"{name}\"");
         let text = |field: &str, d: &Dynamic| -> Result<Option<String>, String> {
@@ -1884,11 +1926,12 @@ impl FileRules {
                 .map(|t| Some(t.trim().to_string()).filter(|t| !t.is_empty()))
                 .map_err(|_| format!("{what}: {field} should be a text, not {}", d.type_name()))
         };
-        let (mut description, mut location) = (None, None);
+        let (mut description, mut location, mut title) = (None, None, None);
         let mut widgets: Vec<WidgetDecl> = Vec::new();
         let mut sections: Vec<Section> = Vec::new();
         for (field, value) in fields {
             match field.as_str() {
+                "title" => title = text(&field, &value)?,
                 "description" => description = text(&field, &value)?,
                 "location" => location = text(&field, &value)?,
                 "widgets" => {
@@ -1959,7 +2002,7 @@ impl FileRules {
                 }
                 _ => {
                     return Err(format!(
-                        "{what}: unknown field \"{field}\" (use widgets, location or description)"
+                        "{what}: unknown field \"{field}\" (use title, widgets, location or description)"
                     ));
                 }
             }
@@ -1969,7 +2012,8 @@ impl FileRules {
         }
         Ok(Card {
             info: CardInfo {
-                name: name.to_string(),
+                id: name.to_string(),
+                title: title.unwrap_or_else(|| name.to_string()),
                 file: String::new(),
                 description,
                 location,
@@ -2844,12 +2888,12 @@ impl RuleSet {
                 }
             }
             for r in &file.cards {
-                if let Some(&other) = card_names.get(&r.info.name.to_lowercase()) {
-                    return clash("Card", &r.info.name, other);
+                if let Some(&other) = card_names.get(&r.info.id.to_lowercase()) {
+                    return clash("Card", &r.info.id, other);
                 }
             }
             for r in &file.cards {
-                card_names.insert(r.info.name.to_lowercase(), f);
+                card_names.insert(r.info.id.to_lowercase(), f);
             }
             if file.dashboard.is_some() {
                 if let Some(other) = dashboard_file {
@@ -3107,7 +3151,7 @@ impl RuleSet {
             };
             for (r, card) in file.cards.iter().enumerate() {
                 let mut info = card.info.clone();
-                let card_name = info.name.clone();
+                let card_name = info.id.clone();
                 let mut later = Vec::new();
                 for w in &mut info.widgets {
                     let label = w.label.clone();
@@ -4251,7 +4295,8 @@ mod tests {
             variable("mode", #{ type: "Mode", initial: "home" });
             variable("guests", #{ initial: false });
             variable("level", #{ initial: 50, min: 0, max: 100, step: 10 });
-            card("Living room", #{
+            card("living", #{
+                title: "Living room",
                 location: "Stue",
                 description: "Downstairs",
                 widgets: [
@@ -4273,7 +4318,10 @@ mod tests {
         )
         .unwrap();
         let card = &set.cards()[0];
-        assert_eq!(card.name, "Living room");
+        assert_eq!(
+            (card.id.as_str(), card.title.as_str()),
+            ("living", "Living room")
+        );
         assert_eq!(card.location.as_deref(), Some("Stue"));
         assert_eq!(card.widgets.len(), 7);
         assert_eq!(
@@ -4601,12 +4649,7 @@ mod tests {
         // Without a dashboard: file order, flowing.
         let (set, errors) = RuleSet::compile_files(&[("a.rhai", &a), ("b.rhai", &b)]);
         assert!(errors.is_empty(), "{errors:?}");
-        let names = |set: &RuleSet| {
-            set.cards()
-                .iter()
-                .map(|c| c.name.clone())
-                .collect::<Vec<_>>()
-        };
+        let names = |set: &RuleSet| set.cards().iter().map(|c| c.id.clone()).collect::<Vec<_>>();
         assert_eq!(names(&set), ["A1", "A2", "B1", "B2", "B3"]);
         assert_eq!(set.dashboard(), [DashItem::Flow(vec![0, 1, 2, 3, 4])]);
 
@@ -4673,6 +4716,64 @@ mod tests {
                 .1
                 .contains("dashboard(...) is also written in a.rhai"),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn cards_have_an_id_and_a_title() {
+        let (set, errors) = RuleSet::compile_files(&[
+            (
+                "a.rhai",
+                r#"card("bath1", #{ title: "Bad i første etg", location: "Bad" });
+                   card("lights_up", #{ title: "Lys", location: "Opp" });
+                   card("lights-down", #{ title: "Lys", location: "Ned" });
+                   card("Garage", #{ location: "Garage" });"#,
+            ),
+            (
+                "d.rhai",
+                r#"dashboard([ row(["LIGHTS_UP", "lights-down"]), "bath1" ]);"#,
+            ),
+        ]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let shown: Vec<(&str, &str)> = set
+            .cards()
+            .iter()
+            .map(|c| (c.id.as_str(), c.title.as_str()))
+            .collect();
+        // Titles needn't be unique; without one, the ID is shown.
+        assert_eq!(
+            shown,
+            [
+                ("lights_up", "Lys"),
+                ("lights-down", "Lys"),
+                ("bath1", "Bad i første etg"),
+                ("Garage", "Garage"),
+            ]
+        );
+        let err = |text: &str| RuleSet::compile(text).unwrap_err();
+        assert_eq!(
+            err(r#"card("Bad i første etg", #{ location: "Bad" });"#),
+            "Card \"Bad i første etg\": an ID uses letters, digits, _ and -; give it a title for \
+             the rest, e.g. card(\"bad_i_forste_etg\", #{ title: \"Bad i første etg\", ... })"
+        );
+        assert!(err(r#"card("Vær", #{ location: "x" });"#).contains("card(\"vaer\""));
+        assert!(
+            err(r#"card("a", #{ location: "x" }); card("A", #{ location: "y" });"#)
+                .contains("two cards with the ID \"A\"")
+        );
+        assert!(
+            err(r#"card("a", #{ title: 5, location: "x" });"#).contains("title should be a text")
+        );
+        let (_, errors) = RuleSet::compile_files(&[
+            (
+                "a.rhai",
+                r#"card("bath1", #{ title: "Bad", location: "Bad" });"#,
+            ),
+            ("d.rhai", r#"dashboard(["Bad"]);"#),
+        ]);
+        assert!(
+            errors[0].1.contains("there is no card \"Bad\""),
+            "titles aren't IDs"
         );
     }
 }

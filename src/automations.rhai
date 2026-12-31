@@ -176,7 +176,8 @@
 //
 // variable("guests", #{ initial: false });
 //
-// card("Living room", #{
+// card("living", #{
+//     title: "Living room",
 //     widgets: [
 //         toggle("Guests", variable("guests")),
 //         button("Movie", "movie"),
