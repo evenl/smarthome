@@ -129,22 +129,28 @@ services:
       # - MQTT_PASSWORD=...
     ports:
       - 4000:4000                   # TeslaMate's page: log in to Tesla, geofences
+    volumes:
+      - ./import:/opt/app/import
     cap_drop:
       - all
   database:
-    image: postgres:17
+    image: postgres:19-trixie
     restart: always
     environment:
       - POSTGRES_USER=teslamate
-      - POSTGRES_PASSWORD=...
+      - POSTGRES_PASSWORD=...       # the same as DATABASE_PASS
       - POSTGRES_DB=teslamate
     volumes:
-      - teslamate-db:/var/lib/postgresql/data
+      - teslamate-db:/var/lib/postgresql
 volumes:
   teslamate-db:
 ```
 
-Then open port 4000 and log in with your Tesla account. TeslaMate uses
+It is TeslaMate's [Docker example](https://docs.teslamate.org/docs/installation/docker)
+without `grafana` and `mosquitto` (and their volumes), with `MQTT_HOST`
+pointing at your broker. Then open port 4000 and sign in with an access and a
+refresh token, as TeslaMate's docs describe; skip their Grafana steps. Keep
+port 4000 on your home network: it has no login of its own. TeslaMate uses
 Tesla's owner API, which Tesla doesn't document and could change; TeslaMate's
 updates follow such changes.
 
