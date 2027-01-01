@@ -71,9 +71,9 @@ mapper("Shelly Gen1 relay", #{
 In all starter mappers `transition` is in milliseconds. So a rule can say:
 
 ```rust
-device("Outside/Light", "relay/0", "on", "off")              // a Shelly 1
-device("Porch/Dimmer", "light:0.output", true, false)        // a Shelly Dimmer Gen3
-device("Bathroom/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 },
+device("outside/Light", "relay/0", "on", "off")              // a Shelly 1
+device("porch/Dimmer", "light:0.output", true, false)        // a Shelly Dimmer Gen3
+device("bathroom/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 },
                           #{ "light/0": "off" })             // a Gen1 dimmer, one message
 ```
 

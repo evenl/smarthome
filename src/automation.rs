@@ -30,7 +30,7 @@ const MAX_OPERATIONS: u64 = 200_000;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputSource {
     /// A value of a device: `device` as written in the script
-    /// (`Location/Name`, `Name` or a device ID).
+    /// (`location_id/Name`, `Name` or a device ID).
     Value { device: String, key: String },
     /// Whether another rule is on.
     Rule(String),
@@ -131,7 +131,7 @@ pub struct RuleInfo {
 /// on, those in `off` when it turns off (either may be empty).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlInfo {
-    /// As written: "Location/Name", a name or a device ID.
+    /// As written: "location_id/Name", a name or a device ID.
     pub device: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<(String, Value)>,
@@ -1209,6 +1209,8 @@ pub struct FileRules {
     cards: Vec<Card>,
     /// Its `dashboard(...)`, if it has one.
     dashboard: Option<Vec<DashDecl>>,
+    /// The text it was compiled from (to find what it names).
+    text: String,
 }
 
 impl std::fmt::Debug for FileRules {
@@ -1877,6 +1879,7 @@ impl FileRules {
             enumerations,
             cards,
             dashboard,
+            text: text.to_string(),
         })
     }
 
@@ -3344,6 +3347,24 @@ impl RuleSet {
     }
 
     /// The cards (all files, in file order), for the frontends.
+    /// The files that name the location `id` (ignoring case): a card's
+    /// `location`, or a device written `"id/Name"` anywhere in the file.
+    pub fn files_naming_location(&self, id: &str) -> Vec<String> {
+        let device = format!("\"{}/", id.to_ascii_lowercase());
+        self.files
+            .iter()
+            .filter(|f| {
+                f.cards.iter().any(|c| {
+                    c.info
+                        .location
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(id))
+                }) || f.text.to_ascii_lowercase().contains(&device)
+            })
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
     pub fn cards(&self) -> &[CardInfo] {
         &self.card_infos
     }

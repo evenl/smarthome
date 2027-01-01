@@ -109,7 +109,7 @@ fn draw_naming(f: &mut Frame, app: &App, naming: &Naming) {
         NamingTarget::SetLocationId(id) => Line::from(vec![
             Span::raw("Location  ").dim(),
             Span::raw(app.location_name(Some(id)).unwrap_or_default().to_string()),
-            Span::raw(" · scripts' cards use the ID").dim(),
+            Span::raw(" · scripts use the ID").dim(),
         ]),
     };
     let hint = if naming.fields().len() > 1 {

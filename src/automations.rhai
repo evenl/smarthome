@@ -8,9 +8,9 @@
 //
 // Each rule("name", #{ ... }) is a condition that is on or off. Its fields:
 //   inputs       what the rule looks at, by name:
-//                  value("Kitchen/Freezer", "temperature")  a device value
+//                  value("kitchen/Freezer", "temperature")  a device value
 //                  rule_state("Nobody home")                whether a rule is on
-//                Devices are named "Location/Name" as in My devices, or just
+//                Devices are named "location_id/Name" as in My devices, or just
 //                "Name" when only one device has that name (a device ID works
 //                too).
 //   when         a function from the inputs to true (on) or false (off),
@@ -66,7 +66,7 @@
 // Triggers: where a rule is on or off, a trigger fires at a moment, each time
 // one of its inputs changes:
 //   trigger("Button pressed", #{
-//       inputs:  #{ b: value("Hall/Button", "action") },
+//       inputs:  #{ b: value("hall/Button", "action") },
 //       when:    |i, old| i.b == "single",       // optional filter
 //       set:     #{ presses: |v, i| v + 1 },      // set variables
 //       notify:  |i| `Button: ${i.b}`,            // a notification
@@ -99,13 +99,13 @@
 // Examples (remove the // to use them, and use your own device names):
 //
 // rule("Freezer warm", #{
-//     inputs: #{ temp: value("Kitchen/Freezer", "temperature") },
+//     inputs: #{ temp: value("kitchen/Freezer", "temperature") },
 //     when:   |i| i.temp > -12,
 //     notify: |i| `Freezer is at ${i.temp} °C`,
 // });
 //
 // rule("Door left open", #{
-//     inputs:   #{ door: value("Hallway/Front door", "contact") },
+//     inputs:   #{ door: value("hallway/Front door", "contact") },
 //     when:     |i| !i.door,
 //     delay_on: minutes(5),
 //     notify:   "The front door has been open for 5 minutes",
@@ -131,8 +131,8 @@
 //
 // rule("Nobody home", #{
 //     description: "No motion in the hallway and the front door shut",
-//     inputs: #{ hall: value("Hallway/Motion", "occupancy"),
-//                door: value("Hallway/Front door", "contact") },
+//     inputs: #{ hall: value("hallway/Motion", "occupancy"),
+//                door: value("hallway/Front door", "contact") },
 //     when:   |i| !i.hall && i.door,
 // });
 //
@@ -144,7 +144,7 @@
 // });
 //
 // trigger("Hall button", #{
-//     inputs:  #{ b: value("Hallway/Button", "action") },
+//     inputs:  #{ b: value("hallway/Button", "action") },
 //     when:    |i, old| i.b == "single",
 //     restart: ["Nobody home"],
 // });
@@ -152,16 +152,16 @@
 // Controlling devices (see docs/automations.md, "Controlling devices"):
 //
 // rule("Hall light", #{
-//     inputs:    #{ m: value("Hallway/Motion", "occupancy") },
+//     inputs:    #{ m: value("hallway/Motion", "occupancy") },
 //     when:      |i| i.m,
 //     delay_off: minutes(2),
-//     control:   [ device("Hallway/Lamp", "state", "ON", "OFF") ],
+//     control:   [ device("hallway/Lamp", "state", "ON", "OFF") ],
 // });
 //
 // trigger("Fan button", #{
-//     inputs: #{ b: value("Kitchen/Button", "action") },
+//     inputs: #{ b: value("kitchen/Button", "action") },
 //     when:   |i, old| i.b == "single",
-//     send:   [ command("Kitchen/Fan", "state", "TOGGLE") ],
+//     send:   [ command("kitchen/Fan", "state", "TOGGLE") ],
 // });
 //
 // Time of day: clock() (see docs/automations.md, "Time of day"; sunrise and sunset need
@@ -181,11 +181,11 @@
 //     widgets: [
 //         toggle("Guests", variable("guests")),
 //         button("Movie", "movie"),
-//         display("Temperature", value("Living room/Sensor", "temperature")),
+//         display("Temperature", value("living_room/Sensor", "temperature")),
 //     ],
 // });
 //
 // trigger("Movie time", #{
 //     inputs: #{ b: button("movie") },
-//     send:   [ command("Living room/Lamp", "brightness", 20) ],
+//     send:   [ command("living_room/Lamp", "brightness", 20) ],
 // });

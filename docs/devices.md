@@ -298,9 +298,10 @@ You choose which discovered devices to use. They get a name and a location.
   location (ignoring case).
 - **Locations** are your rooms and areas. Each has an ID: letters, digits,
   `_` and `-`, unique ignoring case, made from the name when you add it
-  (`Bad 1.etg` → `bad_1_etg`) unless you type one. Devices, and cards in
-  scripts (`location: "kitchen"`), refer to it, so renaming a location
-  changes only its name. Changing an ID is refused while a card uses it.
+  (`Bad 1.etg` → `bad_1_etg`) unless you type one. Devices and scripts refer
+  to it: cards as `location: "kitchen"`, rules and widgets name devices as
+  `"kitchen/Freezer"`. So renaming a location changes only its name.
+  Changing an ID is refused while a script uses it.
 - **Removing** a device puts it back among the available ones. Its history is
   kept; its monitors are removed.
 - **Saved** in `devices.toml`, with the vendor and model each device last

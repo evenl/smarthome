@@ -1227,16 +1227,13 @@ function isDeviceValue(spec, key) {
   return specs ? specs.some((s) => s.key === key) : true;
 }
 
-// The ID of a device as written in a script: an ID, "Location/Name" or a
+// The ID of a device as written in a script: an ID, "location_id/Name" or a
 // name of one device.
 function deviceId(spec) {
   let id = state.nodes.has(spec) ? spec : null;
   if (!id) {
     const wanted = spec.trim().toLowerCase();
-    const label = (d) => {
-      const location = locationName(d.location);
-      return (location ? `${location}/${displayName(d)}` : displayName(d)).toLowerCase();
-    };
+    const label = (d) => (d.location ? `${d.location}/${displayName(d)}` : displayName(d)).toLowerCase();
     const byLabel = state.devices.filter((d) => label(d) === wanted);
     const byName = state.devices.filter((d) => displayName(d).toLowerCase() === wanted);
     const found = byLabel.length === 1 ? byLabel[0] : byLabel.length === 0 && byName.length === 1 ? byName[0] : null;

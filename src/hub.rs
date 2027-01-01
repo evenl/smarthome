@@ -1841,12 +1841,17 @@ impl Hub {
         }
     }
 
-    /// The device a rule's input means: a device ID, "Location/Name" or a
+    /// The device a script means: a device ID, "location_id/Name" or a
     /// name only one device of My devices has.
     fn resolve_device(&self, spec: &str) -> Result<String, String> {
         if self.nodes.contains_key(spec) || self.is_selected(spec) {
             return Ok(spec.to_string());
         }
+        let location_by_id = |place: &str| {
+            self.locations
+                .iter()
+                .find(|l| l.id.eq_ignore_ascii_case(place.trim()))
+        };
         let named = |name: &str, location: Option<Option<&str>>| {
             self.devices
                 .iter()
@@ -1855,10 +1860,10 @@ impl Hub {
                 .map(|d| d.id.clone())
                 .collect::<Vec<_>>()
         };
-        // "Location/Name", trying each '/' as names may contain one.
+        // "location_id/Name", trying each '/' as names may contain one.
         for (i, _) in spec.match_indices('/') {
             let (place, name) = (&spec[..i], &spec[i + 1..]);
-            if let Some(location) = self.location(place.trim()) {
+            if let Some(location) = location_by_id(place) {
                 let found = named(name, Some(Some(location.id.as_str())));
                 if let [id] = found.as_slice() {
                     return Ok(id.clone());
@@ -1867,10 +1872,39 @@ impl Hub {
         }
         match named(spec, None).as_slice() {
             [id] => Ok(id.clone()),
-            [] => Err(format!("No device \"{spec}\" in My devices")),
-            _ => Err(format!(
-                "Several devices are named \"{spec}\"; write it as Location/{spec}"
-            )),
+            [] => {
+                // A location's name written instead of its ID: say the ID.
+                for (i, _) in spec.match_indices('/') {
+                    let (place, name) = (&spec[..i], &spec[i + 1..]);
+                    if location_by_id(place).is_none()
+                        && let Some(l) = self.location(place)
+                    {
+                        return Err(format!(
+                            "No location \"{}\"; its ID is \"{}\": write \"{}/{name}\"",
+                            place.trim(),
+                            l.id,
+                            l.id
+                        ));
+                    }
+                }
+                Err(format!("No device \"{spec}\" in My devices"))
+            }
+            several => {
+                let ways: Vec<String> = several
+                    .iter()
+                    .map(|id| {
+                        let device = self.devices.iter().find(|d| &d.id == id).unwrap();
+                        match &device.location {
+                            Some(l) => format!("{l}/{}", device.display_name()),
+                            None => id.clone(),
+                        }
+                    })
+                    .collect();
+                Err(format!(
+                    "Several devices are named \"{spec}\"; write it as {}",
+                    ways.join(", ")
+                ))
+            }
         }
     }
 
@@ -3613,26 +3647,16 @@ impl Hub {
         Ok(id.to_string())
     }
 
-    /// Changes a location's ID; refused while a card of the scripts uses
-    /// the old one, as it would then no longer find it.
+    /// Changes a location's ID; refused while a script uses the old one (a
+    /// card's location, or a device "id/Name"), as it would then no longer
+    /// find it.
     fn set_location_id(&mut self, id: &str, new_id: &str) -> Result<String, String> {
         let location = self.location_by_id(id)?.clone();
         let new_id = self.location_id_free(new_id.trim(), Some(id))?;
         if new_id == id {
             return Ok(format!("{} keeps the ID {id}", location.name));
         }
-        let mut files: Vec<&str> = self
-            .rule_set
-            .cards()
-            .iter()
-            .filter(|c| {
-                c.location
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case(id))
-            })
-            .map(|c| c.file.as_str())
-            .collect();
-        files.dedup();
+        let files = self.rule_set.files_naming_location(id);
         if !files.is_empty() {
             return Err(format!(
                 "{id} is used in {}; change it to {new_id} there first",
@@ -7452,5 +7476,60 @@ pub(crate) mod tests {
             },
         );
         assert_eq!(h.locations()[0].id, "bad_1_etg");
+    }
+
+    #[test]
+    fn rules_name_devices_by_location_id() {
+        let mut h = hub();
+        for (topic, location) in [("home/a/x", "Bad 1.etg"), ("home/b/x", "Yttergang")] {
+            h.mqtt(topic, b"1");
+            let id = format!("plain:{}", &topic[..6]);
+            h.request(Request::AddDevice {
+                id: id.clone(),
+                name: "Motion".into(),
+                location: Some(location.into()),
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            h.resolve_device("bad_1_etg/Motion").unwrap(),
+            "plain:home/a"
+        );
+        assert_eq!(
+            h.resolve_device("YTTERGANG/motion").unwrap(),
+            "plain:home/b"
+        );
+        // The location's name says its ID.
+        assert_eq!(
+            h.resolve_device("Bad 1.etg/Motion").unwrap_err(),
+            "No location \"Bad 1.etg\"; its ID is \"bad_1_etg\": write \"bad_1_etg/Motion\""
+        );
+        assert_eq!(
+            h.resolve_device("Motion").unwrap_err(),
+            "Several devices are named \"Motion\"; write it as bad_1_etg/Motion, yttergang/Motion"
+        );
+        assert!(
+            h.resolve_device("kitchen/Motion")
+                .unwrap_err()
+                .contains("No device")
+        );
+
+        // A rule naming it keeps the ID from changing, as a card does.
+        h.use_rules(
+            RuleSet::compile(
+                r#"rule("Moving", #{ inputs: #{ m: value("Bad_1_etg/Motion", "x") }, when: |i| i.m == 1 });"#,
+            )
+            .unwrap(),
+        );
+        let set_id = |id: &str| Request::SetLocationId {
+            id: id.into(),
+            new_id: "bath".into(),
+        };
+        assert!(
+            h.request(set_id("bad_1_etg"))
+                .unwrap_err()
+                .contains("is used in")
+        );
+        assert!(h.request(set_id("yttergang")).is_ok());
     }
 }

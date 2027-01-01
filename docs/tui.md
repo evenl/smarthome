@@ -118,7 +118,7 @@ location" lists the rest.
 |---|---|
 | `a` | Add: a name, and the ID scripts use (made from the name; `Tab` to type your own) |
 | `r` / `Enter` | Rename; the ID stays |
-| `i` | Change the ID. Refused while a card uses it: change the script first. |
+| `i` | Change the ID. Refused while a script uses it: change the script first. |
 | `d` / `Del` | Remove. Its devices are left without a location; with devices in it, press twice. |
 
 ## Monitors

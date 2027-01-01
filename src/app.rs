@@ -2586,7 +2586,7 @@ impl App {
     }
 
     /// The current value of `key` of a device named as in scripts: a
-    /// device ID, "Location/Name" or a name only one device has.
+    /// device ID, "location_id/Name" or a name only one device has.
     pub fn device_value(&self, spec: &str, key: &str) -> Option<&Value> {
         let id = self.device_id(spec)?;
         self.nodes.get(&id)?.properties.get(key).map(|p| &p.value)
@@ -2602,21 +2602,15 @@ impl App {
         }
     }
 
-    /// The ID of a device as written in a script: an ID, "Location/Name" or
-    /// a name of one device.
+    /// The ID of a device as written in a script: an ID, "location_id/Name"
+    /// or a name of one device.
     fn device_id(&self, spec: &str) -> Option<String> {
         Some(if self.nodes.contains_key(spec) {
             spec.to_string()
         } else {
-            let label = |d: &SavedDevice| {
-                let location = d
-                    .location
-                    .as_ref()
-                    .and_then(|l| self.locations.iter().find(|x| &x.id == l));
-                match location {
-                    Some(l) => format!("{}/{}", l.name, d.display_name()),
-                    None => d.display_name().to_string(),
-                }
+            let label = |d: &SavedDevice| match &d.location {
+                Some(l) => format!("{l}/{}", d.display_name()),
+                None => d.display_name().to_string(),
             };
             let by_label: Vec<_> = self
                 .selected

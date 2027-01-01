@@ -30,7 +30,7 @@ Automations screen can draw what it is connected to.
 
 ```rust
 rule("Freezer warm", #{
-    inputs: #{ temp: value("Kitchen/Freezer", "temperature") },
+    inputs: #{ temp: value("kitchen/Freezer", "temperature") },
     when:   |i| i.temp > -12,
     notify: |i| `Freezer is at ${i.temp} °C`,
 });
@@ -47,7 +47,7 @@ rule("Door opened while away", #{
 
 | Input | Value |
 |---|---|
-| `value(device, key)` | A device's value. Name the device `"Location/Name"` as in My devices, or `"Name"` when only one device has that name. A device ID works too. |
+| `value(device, key)` | A device's value. Name the device `"location_id/Name"` as in My devices, or `"Name"` when only one device has that name. A device ID works too. |
 | `rule_state(name)` | `true` while that rule is on. Rules can build on each other, but not in a loop. |
 | `variable(name)` | A variable's value. See [Variables](#variables). |
 | `clock()` | The local time. See [Time of day](#time-of-day). |
@@ -99,7 +99,7 @@ Times are written `seconds(n)`, `minutes(n)` or `hours(n)`.
 
 ```rust
 rule("Door left open", #{
-    inputs:   #{ door: value("Hallway/Front door", "contact") },
+    inputs:   #{ door: value("hallway/Front door", "contact") },
     when:     |i| !i.door,
     delay_on: minutes(5),
     notify:   "The front door has been open for 5 minutes",
@@ -135,7 +135,7 @@ pressed.
 variable("presses", #{ initial: 0 });
 
 trigger("Button pressed", #{
-    inputs:  #{ b: value("Hallway/Button", "action"), n: variable("presses") },
+    inputs:  #{ b: value("hallway/Button", "action"), n: variable("presses") },
     on:      ["b"],                          // optional: the inputs that fire it
     when:    |i, old| i.b == "single",       // optional filter
     set:     #{ presses: |v, i| v + 1 },     // set variables
@@ -259,7 +259,7 @@ rule("Night", #{
 
 ```rust
 rule("Night light", #{
-    inputs: #{ m: value("Bathroom/Motion", "occupancy"), t: clock() },
+    inputs: #{ m: value("bathroom/Motion", "occupancy"), t: clock() },
     when:   |i| i.m && (i.t.hour >= 22 || i.t.hour < 6),
 });
 
@@ -315,11 +315,11 @@ trigger("Startup", #{
 });
 
 rule("Basement hall light", #{
-    inputs: #{ s: app_state(), m: value("Basement hall/Motion", "occupancy") },
+    inputs: #{ s: app_state(), m: value("basement_hall/Motion", "occupancy") },
     // On at a start or reload; then off after the delay if nobody is there.
     when:   |i| i.s == "start" || i.s == "reload" || i.m,
     delay_off: minutes(10),
-    control: [ device("Basement hall/Light", "relay/0", "on", "off") ],
+    control: [ device("basement_hall/Light", "relay/0", "on", "off") ],
 });
 ```
 
@@ -335,19 +335,19 @@ Rules and triggers can send commands to devices.
 
 ```rust
 rule("Hall light", #{
-    inputs:    #{ m: value("Hallway/Motion", "occupancy") },
+    inputs:    #{ m: value("hallway/Motion", "occupancy") },
     when:      |i| i.m,
     delay_off: minutes(2),
     // The lamp follows the rule: ON when it turns on, OFF when it turns off.
-    control:   [ device("Hallway/Lamp", "state", "ON", "OFF") ],
+    control:   [ device("hallway/Lamp", "state", "ON", "OFF") ],
     // Sent once when it turns on (send_when_off: when it turns off).
-    send_when_on: [ command("Hallway/Lamp", "brightness", |i| 200) ],
+    send_when_on: [ command("hallway/Lamp", "brightness", |i| 200) ],
 });
 
 trigger("Fan button", #{
-    inputs: #{ b: value("Kitchen/Button", "action") },
+    inputs: #{ b: value("kitchen/Button", "action") },
     when:   |i, old| i.b == "single",
-    send:   [ command("Kitchen/Fan", "state", "TOGGLE"),
+    send:   [ command("kitchen/Fan", "state", "TOGGLE"),
               publish("shellies/plug/relay/0/command", "on") ],
 });
 ```
@@ -362,7 +362,7 @@ trigger("Fan button", #{
 | Helper | |
 |---|---|
 | `device(dev, key, on, off)` | One value. Leave out `off` to send only when it turns on. |
-| `device(dev, #{…}, #{…})` | Several values together, e.g. `device("Bathroom/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })`. The mapper makes one message of them, so the light goes straight to its brightness. |
+| `device(dev, #{…}, #{…})` | Several values together, e.g. `device("bathroom/Dimmer", #{ "light/0": "on", brightness: 80, transition: 5000 }, #{ "light/0": "off" })`. The mapper makes one message of them, so the light goes straight to its brightness. |
 | `command(dev, key, value)` | Sets one value. `value` may be a function of the inputs: `\|i\| i.level * 2`. |
 | `command(dev, values)` | Sets several values together, from a map or a function giving one. |
 | `publish(topic, payload)` | Any MQTT message (not retained), for devices no mapper knows. A map payload is sent as JSON. |
@@ -378,7 +378,7 @@ trigger("Fan button", #{
   the device's value: green when they agree, yellow with `(now …)` when they
   don't.
 - **Logged:** each command is logged as debug, e.g.
-  "Hall light sent Hallway/Lamp state = ON". One that can't be sent is logged
+  "Hall light sent hallway/Lamp state = ON". One that can't be sent is logged
   as an error.
 - **Values from functions** show as the last value sent, e.g.
   `Hallway/Lamp brightness = 200 (when on, from the script, sent 21:04)`,
@@ -413,7 +413,7 @@ card("living", #{
         selector("Mode", variable("mode")),
         selector("Light level", variable("level")),
         button("Movie", "movie"),
-        display("Temperature", value("Living room/Sensor", "temperature")),
+        display("Temperature", value("living_room/Sensor", "temperature")),
         display("Movie light", rule_state("Movie light")),
         display("Status", #{ m: variable("mode"), g: variable("guests") },
                 |i| if i.g { `${i.m}, with guests` } else { i.m }),
@@ -424,8 +424,8 @@ rule("Movie light", #{
     inputs:    #{ b: button("movie"), level: variable("level") },
     when:      |i| i.b,
     delay_off: hours(2),
-    control:   [ device("Living room/Lamp", "state", "ON", "OFF") ],
-    send_when_on: [ command("Living room/Lamp", "brightness", |i| i.level * 2.54) ],
+    control:   [ device("living_room/Lamp", "state", "ON", "OFF") ],
+    send_when_on: [ command("living_room/Lamp", "brightness", |i| i.level * 2.54) ],
 });
 ```
 
@@ -455,9 +455,9 @@ card("bathroom", #{
     widgets: [
         section("Climate", [
             row([
-                display("Temperature", value("Bathroom/Sensor", "temperature"),
+                display("Temperature", value("bathroom/Sensor", "temperature"),
                         #{ decimals: 1, size: "large" }),
-                display("Humidity", value("Bathroom/Sensor", "humidity"),
+                display("Humidity", value("bathroom/Sensor", "humidity"),
                         #{ decimals: 0, size: "large", warn: |v| v > 60, alert: |v| v > 80 }),
             ]),
         ]),
