@@ -23,7 +23,7 @@ use crate::node::{Node, Property, Value};
 use crate::store::{Location, LocationId, SavedDevice};
 
 /// Bumped when messages change incompatibly.
-pub const VERSION: u32 = 43;
+pub const VERSION: u32 = 44;
 
 /// A data source's connection (e.g. to the MQTT broker).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,10 +98,19 @@ pub enum Request {
         location: Option<LocationId>,
     },
     /// Adds a location, and puts `device` (of My devices) in it if given.
+    /// `id` is the ID scripts know it by; none means one made from the name.
     AddLocation {
         name: String,
         #[serde(default)]
+        id: Option<LocationId>,
+        #[serde(default)]
         device: Option<String>,
+    },
+    /// Changes the ID of a location (refused while a script uses it); its
+    /// devices stay in it.
+    SetLocationId {
+        id: LocationId,
+        new_id: LocationId,
     },
     /// Renames a location; its devices stay in it.
     RenameLocation {

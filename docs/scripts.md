@@ -124,7 +124,7 @@ Automations screen. `const NAME = …;` at the top of a file is a constant
 ```rust
 card("living", #{
     title: "Living room",
-    location: "Living room",
+    location: "living_room",
     widgets: [
         toggle("Guests", variable("guests")),
         selector("Mode", variable("mode")),
@@ -139,7 +139,7 @@ card("living", #{
 |---|---|---|
 | `title` | `"Living room"` | shown on the Dashboard (else the ID); needn't be unique |
 | `widgets` | `[ toggle(…), … ]` | the widgets, in order |
-| `location` | `"Name"` | also list that location's devices |
+| `location` | `"living_room"` | also list that location's devices, by its ID |
 | `description` | `"text"` | shown under the title |
 
 | Widget | |

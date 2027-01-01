@@ -296,8 +296,11 @@ You choose which discovered devices to use. They get a name and a location.
 
 - **Names:** several devices can have the same name, but not two in the same
   location (ignoring case).
-- **Locations** are your rooms and areas. Each has a number (`id`); devices
-  refer to it, so renaming a location changes only the location.
+- **Locations** are your rooms and areas. Each has an ID: letters, digits,
+  `_` and `-`, unique ignoring case, made from the name when you add it
+  (`Bad 1.etg` → `bad_1_etg`) unless you type one. Devices, and cards in
+  scripts (`location: "kitchen"`), refer to it, so renaming a location
+  changes only its name. Changing an ID is refused while a card uses it.
 - **Removing** a device puts it back among the available ones. Its history is
   kept; its monitors are removed.
 - **Saved** in `devices.toml`, with the vendor and model each device last
@@ -305,7 +308,7 @@ You choose which discovered devices to use. They get a name and a location.
 
 ```toml
 [[location]]
-id = 1
+id = "kitchen"
 name = "Kitchen"
 
 [[device]]
@@ -314,12 +317,14 @@ name = "0x00158d0003554f2b"
 protocol = "zigbee2mqtt"
 source = "mqtt"
 friendly_name = "Motion"
-location = 1
+location = "kitchen"
 ```
 
 The daemon checks the file at start. Unknown fields, duplicate location IDs, or
 a device in a location that doesn't exist stop it with an error. A location
-added by hand needs a unique `id`.
+added by hand needs a unique `id`. Locations numbered as before (`id = 1`)
+get IDs from their names when the daemon starts; the file as it was is kept
+as `devices.toml.bak`, and the log lists the IDs given.
 
 ## Monitors
 

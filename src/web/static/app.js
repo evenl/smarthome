@@ -818,6 +818,61 @@ function textEditor(key, label, initial, save, placeholder = "") {
   return h("span.editor", field, h("button.primary", { onclick: go }, "Save"), h("button", { onclick: close }, "Cancel"));
 }
 
+/** An ID made from a name, as the daemon makes them (`ids::suggested`):
+ * lower case, æ ø å … made plain, the rest `_`; free among the locations. */
+function suggestedLocationId(name) {
+  const plain = { "æ": "ae", "ä": "ae", "ø": "o", "ö": "o", "å": "a", "à": "a", "á": "a", "â": "a",
+    "é": "e", "è": "e", "ê": "e", "ë": "e", "ü": "u", "ú": "u" };
+  let id = "";
+  for (const c of name.trim().toLowerCase()) {
+    if (/[a-z0-9]/.test(c)) id += c;
+    else if (plain[c]) id += plain[c];
+    else if (!id.endsWith("_")) id += "_";
+  }
+  id = id.replace(/^_+|_+$/g, "") || "location";
+  const taken = (x) => state.locations.some((l) => l.id.toLowerCase() === x.toLowerCase());
+  if (!taken(id)) return id;
+  for (let n = 2; ; n++) if (!taken(`${id}_${n}`)) return `${id}_${n}`;
+}
+
+/** Like textEditor, for a new location: its name, and its ID (made from the
+ * name until it is edited). `save(name, id, done)`; `id` is null if made. */
+function locationEditor(key, label, save, placeholder = "Name") {
+  if (state.form?.key !== key) {
+    return h("button", {
+      onclick: () => { state.form = { key, value: "", id: "", idEdited: false }; render(); },
+    }, label);
+  }
+  const form = state.form;
+  const close = () => { state.form = null; document.activeElement?.blur(); render(); };
+  const idField = h("input.location-id", {
+    type: "text", value: form.id, placeholder: "ID", title: "The ID scripts use: letters, digits, _ and -",
+    oninput: () => { form.id = idField.value; form.idEdited = idField.value.trim() !== ""; },
+  });
+  const field = h("input.name", {
+    type: "text", value: form.value, placeholder, "data-autofocus": true,
+    oninput: () => {
+      form.value = field.value;
+      if (!form.idEdited) {
+        form.id = field.value.trim() ? suggestedLocationId(field.value) : "";
+        idField.value = form.id;
+      }
+    },
+  });
+  const go = () => {
+    const text = field.value.trim();
+    if (!text) return toast("Give it a name", true);
+    save(text, form.idEdited ? idField.value.trim() : null, close);
+  };
+  for (const f of [field, idField]) {
+    f.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") go();
+      if (e.key === "Escape") close();
+    });
+  }
+  return h("span.editor", field, idField, h("button.primary", { onclick: go }, "Save"), h("button", { onclick: close }, "Cancel"));
+}
+
 /** Sends `request`; on success shows the reply and runs `then`. */
 function change(request, then) {
   send(request, (result) => {
@@ -830,25 +885,25 @@ function change(request, then) {
 function locationPicker(device) {
   const key = `newloc:${device.id}`;
   if (state.form?.key === key) {
-    return textEditor(key, "", "", (name, done) =>
-      change({ AddLocation: { name, device: device.id } }, done), "New location");
+    return locationEditor(key, "", (name, id, done) =>
+      change({ AddLocation: { name, id, device: device.id } }, done), "New location");
   }
   const select = h("select", {
     title: "Location",
     onchange: () => {
       select.blur();
-      if (select.value === "new") {
+      if (select.value === "+new") {
         state.form = { key, value: "" };
         render();
         return;
       }
-      const location = select.value === "" ? null : Number(select.value);
+      const location = select.value === "" ? null : select.value;
       change({ SetLocation: { id: device.id, location } });
     },
   },
   h("option", { value: "", selected: device.location === null || device.location === undefined }, "No location"),
-  sortedLocations().map((l) => h("option", { value: String(l.id), selected: l.id === device.location }, l.name)),
-  h("option", { value: "new" }, "New location…"));
+  sortedLocations().map((l) => h("option", { value: l.id, selected: l.id === device.location }, l.name)),
+  h("option", { value: "+new" }, "New location…"));
   return select;
 }
 
@@ -1028,14 +1083,17 @@ function renderLocations() {
         h("td.dim", node ? `${age(node.last_seen)} ago` : "not seen since start"));
       });
   };
-  const header = (name, devices, buttons) => h("tr.group",
+  const header = (name, id, devices, buttons) => h("tr.group",
     h("td", { colSpan: 4 }, h("div.head",
-      h("span.name", name), h("span.dim", count(devices.length)), h("span.spacer"), buttons)));
+      h("span.name", name), id ? h("code.location-id", { title: "The ID scripts use" }, id) : null,
+      h("span.dim", count(devices.length)), h("span.spacer"), buttons)));
   const rows = [];
   for (const [l, devices] of groups) {
-    rows.push(header(l.name, devices, [
+    rows.push(header(l.name, l.id, devices, [
       textEditor(`renloc:${l.id}`, "Rename", l.name, (name, done) =>
         change({ RenameLocation: { id: l.id, new_name: name } }, done)),
+      textEditor(`locid:${l.id}`, "Change ID", l.id, (newId, done) =>
+        change({ SetLocationId: { id: l.id, new_id: newId } }, done), "ID"),
       h("button.danger", {
         onclick: () => {
           if (devices.length && !confirm(`Remove the location ${l.name}?\n\nIts ${count(devices.length)} will have no location.`)) return;
@@ -1045,12 +1103,12 @@ function renderLocations() {
     ]));
     rows.push(...deviceRows(devices));
   }
-  rows.push(header("No location", none, null));
+  rows.push(header("No location", null, none, null));
   rows.push(...deviceRows(none));
   return [h("section.panel.locations",
     h("h2", `Locations (${state.locations.length})`, h("span.spacer"),
-      textEditor("addloc", "Add location", "", (name, done) =>
-        change({ AddLocation: { name, device: null } }, done), "Name")),
+      locationEditor("addloc", "Add location", (name, id, done) =>
+        change({ AddLocation: { name, id, device: null } }, done))),
     h("table.grouped",
       h("thead", h("tr", h("th", "Name"), h("th", "Type"), h("th", "Product"), h("th", "Last seen"))),
       h("tbody", rows)))];
@@ -2803,9 +2861,13 @@ function renderCard(card) {
     }
   }
   if (card.location) {
-    const place = state.locations.find((l) => l.name.toLowerCase() === card.location.toLowerCase());
+    const place = state.locations.find((l) => l.id.toLowerCase() === card.location.toLowerCase());
     if (!place) {
-      parts.push(h("p.description.bad", `There is no location "${card.location}"`));
+      // A location's name written instead of its ID: say the ID.
+      const named = state.locations.find((l) => l.name.toLowerCase() === card.location.trim().toLowerCase());
+      parts.push(h("p.description.bad", named
+        ? `There is no location "${card.location}"; its ID is "${named.id}"`
+        : `There is no location "${card.location}"`));
     } else {
       const devices = state.devices.filter((d) => d.location === place.id)
         .sort((a, b) => displayName(a).toLowerCase().localeCompare(displayName(b).toLowerCase()));

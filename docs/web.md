@@ -27,7 +27,7 @@ Three tabs, as in the TUI:
 |---|---|
 | Available devices | The discovered devices not added yet, with a filter (ID, type, product, vendor, model), and My devices below. Select one to see its values. Add it with a name (the product name is suggested) and a location. |
 | My devices | Details and values. Set values, rename, choose the location, remove (asks first). A value's name, underlined, opens its history; **History** opens the device's. |
-| Locations | Each location with its devices, and "No location". Add, rename, remove (asks first when it has devices). |
+| Locations | Each location with its ID and devices, and "No location". Add (a name, and an ID made from it that you can change), rename, change the ID (refused while a card uses it), remove (asks first when it has devices). |
 
 In a location list, "New location…" lets you type a new one, and "List" goes
 back.

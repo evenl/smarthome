@@ -162,15 +162,11 @@ fn draw_card(f: &mut Frame, area: Rect, app: &App, card: &CardInfo) {
     }
 
     // The devices of the card's location.
-    if let Some(name) = &card.location {
+    if let Some(id) = &card.location {
         lines.push(Line::default());
-        match app
-            .locations
-            .iter()
-            .find(|l| l.name.eq_ignore_ascii_case(name))
-        {
-            Some(location) => {
-                let devices = app.devices_in(Some(location.id));
+        match app.card_location(id) {
+            Ok(location) => {
+                let devices = app.devices_in(Some(&location.id));
                 lines.push(Line::from(format!("Devices in {}", location.name)).bold());
                 if devices.is_empty() {
                     lines.push(Line::from("  none").dim());
@@ -182,7 +178,7 @@ fn draw_card(f: &mut Frame, area: Rect, app: &App, card: &CardInfo) {
                     lines.push(line);
                 }
             }
-            None => lines.push(Line::from(format!("There is no location \"{name}\"")).red()),
+            Err(e) => lines.push(Line::from(e).red()),
         }
     }
     f.render_widget(Paragraph::new(lines), inner);

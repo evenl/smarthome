@@ -1307,6 +1307,11 @@ impl Hub {
         count
     }
 
+    /// Logs something the daemon did as it started.
+    pub fn note(&mut self, text: &str) {
+        self.log(Level::Info, "Daemon", text.to_string(), false);
+    }
+
     /// Re-reads the automations files that changed (all when `force`), and
     /// puts the rules together again if any did. A file with a mistake
     /// keeps its last good version running.
@@ -1842,11 +1847,11 @@ impl Hub {
         if self.nodes.contains_key(spec) || self.is_selected(spec) {
             return Ok(spec.to_string());
         }
-        let named = |name: &str, location: Option<Option<LocationId>>| {
+        let named = |name: &str, location: Option<Option<&str>>| {
             self.devices
                 .iter()
                 .filter(|d| d.display_name().eq_ignore_ascii_case(name.trim()))
-                .filter(|d| location.is_none_or(|l| d.location == l))
+                .filter(|d| location.is_none_or(|l| d.location.as_deref() == l))
                 .map(|d| d.id.clone())
                 .collect::<Vec<_>>()
         };
@@ -1854,7 +1859,7 @@ impl Hub {
         for (i, _) in spec.match_indices('/') {
             let (place, name) = (&spec[..i], &spec[i + 1..]);
             if let Some(location) = self.location(place.trim()) {
-                let found = named(name, Some(Some(location.id)));
+                let found = named(name, Some(Some(location.id.as_str())));
                 if let [id] = found.as_slice() {
                     return Ok(id.clone());
                 }
@@ -2405,7 +2410,7 @@ impl Hub {
             .devices
             .iter()
             .find(|d| d.id == id)
-            .and_then(|d| self.location_label(d.location));
+            .and_then(|d| self.location_label(d.location.as_deref()));
         match location {
             Some(l) => format!("{l}/{name}"),
             None => name,
@@ -2877,7 +2882,7 @@ impl Hub {
     fn silence_text(&self, m: &Monitor, last: Option<i64>, now: i64) -> String {
         let device = self.devices.iter().find(|d| d.id == m.device_id);
         let mut name = self.device_name(&m.device_id);
-        if let Some(location) = self.location_label(device.and_then(|d| d.location)) {
+        if let Some(location) = self.location_label(device.and_then(|d| d.location.as_deref())) {
             name.push_str(&format!(" in {location}"));
         }
         let since = last.unwrap_or(self.started_at).max(self.started_at);
@@ -2902,7 +2907,7 @@ impl Hub {
     fn monitor_text(&self, m: &Monitor, state: &MonitorState) -> String {
         let device = self.devices.iter().find(|d| d.id == m.device_id);
         let mut name = self.device_name(&m.device_id);
-        if let Some(location) = self.location_label(device.and_then(|d| d.location)) {
+        if let Some(location) = self.location_label(device.and_then(|d| d.location.as_deref())) {
             name.push_str(&format!(" in {location}"));
         }
         let shown = state.shown.clone().unwrap_or_else(|| "—".into());
@@ -3176,6 +3181,7 @@ impl Hub {
                 | Request::SetLocation { .. }
                 | Request::AddLocation { .. }
                 | Request::RenameLocation { .. }
+                | Request::SetLocationId { .. }
                 | Request::RemoveLocation { .. }
         );
         let reply = self.handle(request);
@@ -3197,13 +3203,16 @@ impl Hub {
             Request::SetLocation { id, location } => {
                 self.set_location(&id, location).map(Reply::Done)
             }
-            Request::AddLocation { name, device } => {
-                self.add_location(&name, device.as_deref()).map(Reply::Done)
-            }
+            Request::AddLocation { name, id, device } => self
+                .add_location(&name, id.as_deref(), device.as_deref())
+                .map(Reply::Done),
             Request::RenameLocation { id, new_name } => {
-                self.rename_location(id, &new_name).map(Reply::Done)
+                self.rename_location(&id, &new_name).map(Reply::Done)
             }
-            Request::RemoveLocation { id } => self.remove_location(id).map(Reply::Done),
+            Request::SetLocationId { id, new_id } => {
+                self.set_location_id(&id, &new_id).map(Reply::Done)
+            }
+            Request::RemoveLocation { id } => self.remove_location(&id).map(Reply::Done),
             Request::SetMonitor { monitor, replace } => {
                 self.set_monitor(monitor, replace).map(Reply::Done)
             }
@@ -3301,14 +3310,14 @@ impl Hub {
                 Some(existing) => (Some(existing.clone()), false),
                 None => {
                     let name = self.location_name(l, None)?;
-                    let id = store::next_location_id(&self.locations);
+                    let id = store::new_location_id(&self.locations, &name);
                     (Some(Location { id, name }), true)
                 }
             },
             None => (None, false),
         };
-        let location_id = location.as_ref().map(|l| l.id);
-        self.check_name_free(id, device.display_name(), location_id)?;
+        let location_id = location.as_ref().map(|l| l.id.clone());
+        self.check_name_free(id, device.display_name(), location_id.as_deref())?;
         device.location = location_id;
         // Start the history with the values the device has already reported.
         if let Some(history) = &mut self.history {
@@ -3339,12 +3348,12 @@ impl Hub {
 
     fn rename_device(&mut self, id: &str, name: &str) -> Result<String, String> {
         let (discovered, location) = match self.devices.iter().find(|d| d.id == id) {
-            Some(d) => (d.name.clone(), d.location),
+            Some(d) => (d.name.clone(), d.location.clone()),
             None => return Err("The device is not in My devices".into()),
         };
         let friendly = Self::friendly_name(&discovered, name)?;
         let new_name = friendly.as_deref().unwrap_or(&discovered);
-        self.check_name_free(id, new_name, location)?;
+        self.check_name_free(id, new_name, location.as_deref())?;
         let device = self.devices.iter_mut().find(|d| d.id == id).unwrap();
         let old = device.display_name().to_string();
         device.friendly_name = friendly;
@@ -3470,18 +3479,13 @@ impl Hub {
 
     /// Within a location, device names must be unique (ignoring case).
     /// Devices without a location may share names.
-    fn check_name_free(
-        &self,
-        id: &str,
-        name: &str,
-        location: Option<LocationId>,
-    ) -> Result<(), String> {
+    fn check_name_free(&self, id: &str, name: &str, location: Option<&str>) -> Result<(), String> {
         let Some(location) = location else {
             return Ok(());
         };
         let taken = self.devices.iter().any(|d| {
             d.id != id
-                && d.location == Some(location)
+                && d.location.as_deref() == Some(location)
                 && d.display_name().eq_ignore_ascii_case(name)
         });
         if taken {
@@ -3500,7 +3504,7 @@ impl Hub {
             .find(|l| l.name.eq_ignore_ascii_case(name.trim()))
     }
 
-    fn location_by_id(&self, id: LocationId) -> Result<&Location, String> {
+    fn location_by_id(&self, id: &str) -> Result<&Location, String> {
         self.locations
             .iter()
             .find(|l| l.id == id)
@@ -3508,7 +3512,7 @@ impl Hub {
     }
 
     /// The name of a location, if it exists.
-    fn location_label(&self, id: Option<LocationId>) -> Option<String> {
+    fn location_label(&self, id: Option<&str>) -> Option<String> {
         let id = id?;
         self.locations
             .iter()
@@ -3517,7 +3521,7 @@ impl Hub {
     }
 
     fn set_location(&mut self, id: &str, location: Option<LocationId>) -> Result<String, String> {
-        let label = match location {
+        let label = match &location {
             Some(l) => Some(self.location_by_id(l)?.name.clone()),
             None => None,
         };
@@ -3528,7 +3532,7 @@ impl Hub {
             .ok_or("The device is not in My devices")?
             .display_name()
             .to_string();
-        self.check_name_free(id, &name, location)?;
+        self.check_name_free(id, &name, location.as_deref())?;
         let device = self.devices.iter_mut().find(|d| d.id == id).unwrap();
         device.location = location;
         let message = match label {
@@ -3540,7 +3544,7 @@ impl Hub {
 
     /// A trimmed, valid location name not used by another location
     /// (`except` is the one being renamed).
-    fn location_name(&self, name: &str, except: Option<LocationId>) -> Result<String, String> {
+    fn location_name(&self, name: &str, except: Option<&str>) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("A location needs a name".into());
@@ -3549,7 +3553,7 @@ impl Hub {
             return Err(format!("Names can be at most {MAX_NAME_LEN} characters"));
         }
         if let Some(other) = self.location(name)
-            && Some(other.id) != except
+            && Some(other.id.as_str()) != except
         {
             return Err(format!("There already is a location \"{}\"", other.name));
         }
@@ -3557,16 +3561,24 @@ impl Hub {
     }
 
     /// Adds a location, and puts `device` in it if given.
-    fn add_location(&mut self, name: &str, device: Option<&str>) -> Result<String, String> {
+    fn add_location(
+        &mut self,
+        name: &str,
+        id: Option<&str>,
+        device: Option<&str>,
+    ) -> Result<String, String> {
         let name = self.location_name(name, None)?;
+        let id = match id.map(str::trim).filter(|i| !i.is_empty()) {
+            Some(id) => self.location_id_free(id, None)?,
+            None => store::new_location_id(&self.locations, &name),
+        };
         if let Some(device) = device
             && !self.is_selected(device)
         {
             return Err("The device is not in My devices".into());
         }
-        let id = store::next_location_id(&self.locations);
         self.locations.push(Location {
-            id,
+            id: id.clone(),
             name: name.clone(),
         });
         let Some(device) = device else {
@@ -3580,20 +3592,81 @@ impl Hub {
         self.devices_changed(message)
     }
 
+    /// A valid location ID that no other location (but `except`) has.
+    fn location_id_free(&self, id: &str, except: Option<&str>) -> Result<String, String> {
+        if !crate::ids::valid(id) {
+            return Err(format!(
+                "An ID uses letters, digits, _ and -, e.g. \"{}\"",
+                crate::ids::suggested(id, "location")
+            ));
+        }
+        if let Some(other) = self
+            .locations
+            .iter()
+            .find(|l| l.id.eq_ignore_ascii_case(id) && Some(l.id.as_str()) != except)
+        {
+            return Err(format!(
+                "{} already has the ID \"{}\"",
+                other.name, other.id
+            ));
+        }
+        Ok(id.to_string())
+    }
+
+    /// Changes a location's ID; refused while a card of the scripts uses
+    /// the old one, as it would then no longer find it.
+    fn set_location_id(&mut self, id: &str, new_id: &str) -> Result<String, String> {
+        let location = self.location_by_id(id)?.clone();
+        let new_id = self.location_id_free(new_id.trim(), Some(id))?;
+        if new_id == id {
+            return Ok(format!("{} keeps the ID {id}", location.name));
+        }
+        let mut files: Vec<&str> = self
+            .rule_set
+            .cards()
+            .iter()
+            .filter(|c| {
+                c.location
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(id))
+            })
+            .map(|c| c.file.as_str())
+            .collect();
+        files.dedup();
+        if !files.is_empty() {
+            return Err(format!(
+                "{id} is used in {}; change it to {new_id} there first",
+                files.join(", ")
+            ));
+        }
+        for l in &mut self.locations {
+            if l.id == id {
+                l.id = new_id.clone();
+            }
+        }
+        for d in &mut self.devices {
+            if d.location.as_deref() == Some(id) {
+                d.location = Some(new_id.clone());
+            }
+        }
+        self.emit(Event::Devices(self.devices.clone()));
+        self.locations_changed(format!("{} has the ID {new_id} (was {id})", location.name))
+    }
+
     /// Renames a location. Its devices refer to it by ID, so they stay in it.
-    fn rename_location(&mut self, id: LocationId, new_name: &str) -> Result<String, String> {
+    fn rename_location(&mut self, id: &str, new_name: &str) -> Result<String, String> {
         let old = self.location_by_id(id)?.name.clone();
         let new_name = self.location_name(new_name, Some(id))?;
         self.locations.iter_mut().find(|l| l.id == id).unwrap().name = new_name.clone();
         self.locations_changed(format!("Renamed {old} to {new_name}"))
     }
 
-    fn remove_location(&mut self, id: LocationId) -> Result<String, String> {
+    fn remove_location(&mut self, id: &str) -> Result<String, String> {
         let old = self.location_by_id(id)?.name.clone();
         self.locations.retain(|l| l.id != id);
         let mut moved = 0;
         for device in &mut self.devices {
-            if device.location == Some(id) {
+            if device.location.as_deref() == Some(id) {
                 device.location = None;
                 moved += 1;
             }
@@ -4065,7 +4138,7 @@ pub(crate) mod tests {
         rename(&mut h, "plain:home/b", "Hallway").unwrap();
         assert_eq!(h.devices[1].display_name(), "Hallway");
         assert_eq!(h.devices[0].display_name(), "Hallway");
-        assert_eq!(store::load(&store).unwrap().devices, h.devices);
+        assert_eq!(store::load(&store).unwrap().0.devices, h.devices);
 
         rename(&mut h, "plain:home/a", "hallway").unwrap();
         assert_eq!(h.devices[0].display_name(), "hallway");
@@ -4076,7 +4149,7 @@ pub(crate) mod tests {
             id: "plain:home/a".into(),
         })
         .unwrap();
-        assert_eq!(store::load(&store).unwrap().devices.len(), 1);
+        assert_eq!(store::load(&store).unwrap().0.devices.len(), 1);
         let events = h.take_events();
         assert!(matches!(&events.last().unwrap().1, Event::Devices(d) if d.len() == 1));
         let _ = std::fs::remove_file(store);
@@ -4084,7 +4157,7 @@ pub(crate) mod tests {
 
     /// The ID of the location named `name`.
     fn loc(h: &Hub, name: &str) -> LocationId {
-        h.location(name).unwrap().id
+        h.location(name).unwrap().id.clone()
     }
 
     #[test]
@@ -4099,6 +4172,7 @@ pub(crate) mod tests {
         let ok = |h: &mut Hub, r: Request| h.request(r).unwrap();
         let err = |h: &mut Hub, r: Request| h.request(r).unwrap_err();
         let add = |name: &str| Request::AddLocation {
+            id: None,
             name: name.into(),
             device: None,
         };
@@ -4125,34 +4199,36 @@ pub(crate) mod tests {
         assert_eq!(
             h.locations()
                 .iter()
-                .map(|l| (l.id, l.name.as_str()))
+                .map(|l| (l.id.as_str(), l.name.as_str()))
                 .collect::<Vec<_>>(),
-            [(1, "Kitchen"), (2, "Garage")]
+            [("kitchen", "Kitchen"), ("garage", "Garage")]
         );
         assert!(err(&mut h, add("kitchen")).contains("already"));
         assert!(err(&mut h, add("  ")).contains("needs a name"));
 
         // Devices refer to their location by ID.
         assert_eq!(
-            ok(&mut h, set("plain:home/a", Some(1))),
+            ok(&mut h, set("plain:home/a", Some("kitchen".into()))),
             Reply::Done("home/a is in Kitchen".into())
         );
-        ok(&mut h, set("plain:home/b", Some(1)));
-        assert_eq!(h.devices[0].location, Some(1));
-        assert!(err(&mut h, set("plain:home/a", Some(9))).contains("no longer exists"));
+        ok(&mut h, set("plain:home/b", Some("kitchen".into())));
+        assert_eq!(h.devices[0].location, Some("kitchen".into()));
+        assert!(err(&mut h, set("plain:home/a", Some("nope".into()))).contains("no longer exists"));
         assert!(err(&mut h, set("plain:nope", None)).contains("not in My devices"));
 
         // A new location can be made for a device in one go.
         let r = ok(
             &mut h,
             Request::AddLocation {
+                id: None,
                 name: "Attic".into(),
                 device: Some("plain:home/c".into()),
             },
         );
         assert_eq!(r, Reply::Done("home/c is in the new location Attic".into()));
-        assert_eq!(h.devices[2].location, Some(3));
+        assert_eq!(h.devices[2].location, Some("attic".into()));
         let r = Request::AddLocation {
+            id: None,
             name: "Shed".into(),
             device: Some("plain:nope".into()),
         };
@@ -4165,12 +4241,15 @@ pub(crate) mod tests {
         ok(
             &mut h,
             Request::RenameLocation {
-                id: 1,
+                id: "kitchen".into(),
                 new_name: "Kitchen & dining".into(),
             },
         );
-        assert_eq!(h.devices[1].location, Some(1));
-        assert_eq!(h.location_label(Some(1)).unwrap(), "Kitchen & dining");
+        assert_eq!(h.devices[1].location, Some("kitchen".into()));
+        assert_eq!(
+            h.location_label(Some("kitchen")).unwrap(),
+            "Kitchen & dining"
+        );
         assert!(
             !h.take_events()
                 .iter()
@@ -4178,29 +4257,34 @@ pub(crate) mod tests {
             "devices didn't change"
         );
         let r = Request::RenameLocation {
-            id: 2,
+            id: "garage".into(),
             new_name: "kitchen & DINING".into(),
         };
         assert!(err(&mut h, r).contains("already"));
         ok(
             &mut h,
             Request::RenameLocation {
-                id: 2,
+                id: "garage".into(),
                 new_name: "garage".into(),
             },
         );
         let r = Request::RenameLocation {
-            id: 9,
+            id: "nope".into(),
             new_name: "x".into(),
         };
         assert!(err(&mut h, r).contains("no longer exists"));
 
-        let saved = store::load(&store).unwrap();
+        let saved = store::load(&store).unwrap().0;
         assert_eq!(saved.locations, h.locations());
-        assert_eq!(saved.devices[0].location, Some(1));
+        assert_eq!(saved.devices[0].location, Some("kitchen".into()));
 
         // Removing a location leaves its devices without one.
-        let reply = ok(&mut h, Request::RemoveLocation { id: 1 });
+        let reply = ok(
+            &mut h,
+            Request::RemoveLocation {
+                id: "kitchen".into(),
+            },
+        );
         assert_eq!(
             reply,
             Reply::Done(
@@ -4211,11 +4295,13 @@ pub(crate) mod tests {
         assert_eq!(h.locations().len(), 2);
         let events = h.take_events();
         assert!(matches!(&events.last().unwrap().1, Event::Locations(l) if l.len() == 2));
-        // IDs aren't reused for new locations while higher ones exist.
-        ok(&mut h, add("Cellar"));
-        assert_eq!(loc(&h, "cellar"), 4);
+        // IDs are made from names, and kept free.
+        ok(&mut h, add("Kitchen"));
+        assert_eq!(loc(&h, "kitchen"), "kitchen");
+        ok(&mut h, add("Kitchen!"));
+        assert_eq!(loc(&h, "kitchen!"), "kitchen_2");
         let garage = loc(&h, "garage");
-        ok(&mut h, set("plain:home/a", Some(garage)));
+        ok(&mut h, set("plain:home/a", Some(garage.clone())));
         ok(&mut h, set("plain:home/a", None));
         assert_eq!(h.devices[0].location, None);
         let _ = std::fs::remove_file(store);
@@ -4274,6 +4360,7 @@ pub(crate) mod tests {
             req(
                 &mut h,
                 Request::AddLocation {
+                    id: None,
                     name: name.into(),
                     device: None,
                 },
@@ -4291,14 +4378,14 @@ pub(crate) mod tests {
         };
 
         // Same name without a location, or in different locations: fine.
-        req(&mut h, set("plain:home/a", kitchen)).unwrap();
-        req(&mut h, set("plain:home/b", hall)).unwrap();
+        req(&mut h, set("plain:home/a", kitchen.clone())).unwrap();
+        req(&mut h, set("plain:home/b", hall.clone())).unwrap();
         // A second "Lamp" in the Kitchen is refused, whatever the case.
-        let e = req(&mut h, set("plain:home/c", kitchen)).unwrap_err();
+        let e = req(&mut h, set("plain:home/c", kitchen.clone())).unwrap_err();
         assert_eq!(e, "There already is a device named \"Lamp\" in Kitchen");
         assert_eq!(h.devices[2].location, None);
         req(&mut h, rename("plain:home/c", "Spot")).unwrap();
-        req(&mut h, set("plain:home/c", kitchen)).unwrap();
+        req(&mut h, set("plain:home/c", kitchen.clone())).unwrap();
         // Renaming into a name used in its location is refused too.
         assert!(
             req(&mut h, rename("plain:home/c", "LAMP"))
@@ -4308,7 +4395,7 @@ pub(crate) mod tests {
         assert_eq!(h.devices[2].display_name(), "Spot");
         // ...but a device can keep (or recase) its own name.
         req(&mut h, rename("plain:home/a", "lamp")).unwrap();
-        req(&mut h, set("plain:home/a", kitchen)).unwrap();
+        req(&mut h, set("plain:home/a", kitchen.clone())).unwrap();
         // Clearing the friendly name falls back to the discovered name, also checked.
         req(&mut h, rename("plain:home/c", "home/a")).unwrap();
         assert!(
@@ -4332,6 +4419,7 @@ pub(crate) mod tests {
             })
         };
         h.request(Request::AddLocation {
+            id: None,
             name: "Kitchen".into(),
             device: None,
         })
@@ -4726,6 +4814,7 @@ pub(crate) mod tests {
         h.set_profiles(ProfileSet::compile(battery::STARTER_PROFILES).unwrap());
         h.mqtt("home/b/battery", b"50");
         h.request(Request::AddLocation {
+            id: None,
             name: "Hall".into(),
             device: None,
         })
@@ -5771,6 +5860,7 @@ pub(crate) mod tests {
         .unwrap();
         h.request_from(
             Request::AddLocation {
+                id: None,
                 name: "Attic".into(),
                 device: None,
             },
@@ -6244,6 +6334,7 @@ pub(crate) mod tests {
         );
         h.mqtt("zigbee2mqtt/hall_pir", br#"{"occupancy":false}"#);
         h.request(Request::AddLocation {
+            id: None,
             name: "Hall".into(),
             device: None,
         })
@@ -7303,5 +7394,63 @@ pub(crate) mod tests {
         assert!(!car.recognition.records("location.latitude"));
         h.mqtt("teslamate/cars/1/state", b"offline");
         assert_eq!(h.nodes["teslamate:1"].online, Some(false));
+    }
+
+    #[test]
+    fn location_ids_are_given_chosen_and_kept_while_cards_use_them() {
+        let mut h = hub();
+        let ok = |h: &mut Hub, r: Request| h.request(r).unwrap();
+        let err = |h: &mut Hub, r: Request| h.request(r).unwrap_err();
+        let add = |name: &str, id: Option<&str>| Request::AddLocation {
+            name: name.into(),
+            id: id.map(str::to_string),
+            device: None,
+        };
+        let set_id = |id: &str, new_id: &str| Request::SetLocationId {
+            id: id.into(),
+            new_id: new_id.into(),
+        };
+        ok(&mut h, add("Bad 1.etg", None));
+        ok(&mut h, add("Hall", Some("hallway")));
+        let ids: Vec<&str> = h.locations().iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["bad_1_etg", "hallway"]);
+        assert!(err(&mut h, add("Gang", Some("Hallway"))).contains("Hall already has the ID"));
+        assert!(err(&mut h, add("Gang", Some("gang 2"))).contains("letters, digits"));
+
+        // A device in it follows a new ID.
+        h.mqtt("home/a/x", b"1");
+        ok(
+            &mut h,
+            Request::AddDevice {
+                id: "plain:home/a".into(),
+                name: String::new(),
+                location: Some("hall".into()),
+            },
+        );
+        assert_eq!(h.devices[0].location.as_deref(), Some("hallway"));
+        assert_eq!(
+            ok(&mut h, set_id("hallway", "hall")),
+            Reply::Done("Hall has the ID hall (was hallway)".into())
+        );
+        assert_eq!(h.devices[0].location.as_deref(), Some("hall"));
+        assert!(err(&mut h, set_id("hall", "bad_1_etg")).contains("already has the ID"));
+        assert!(err(&mut h, set_id("nope", "x")).contains("no longer exists"));
+
+        // Not while a card uses it: the script would no longer find it.
+        h.use_rules(RuleSet::compile(r#"card("bath", #{ location: "bad_1_etg" });"#).unwrap());
+        let e = err(&mut h, set_id("bad_1_etg", "bath1"));
+        assert!(
+            e.contains("bad_1_etg is used in") && e.contains("change it to bath1 there first"),
+            "{e}"
+        );
+        // Renaming is fine: the card knows it by its ID.
+        ok(
+            &mut h,
+            Request::RenameLocation {
+                id: "bad_1_etg".into(),
+                new_name: "Bad i første".into(),
+            },
+        );
+        assert_eq!(h.locations()[0].id, "bad_1_etg");
     }
 }

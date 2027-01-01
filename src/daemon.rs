@@ -41,7 +41,7 @@ pub struct Handle {
 /// Devices, catalog and history live next to the config file.
 pub fn open_hub(config: &Config, dir: &Path) -> Result<(Hub, Vec<Box<dyn Source>>)> {
     let store_path = dir.join("devices.toml");
-    let saved = store::load(&store_path)?;
+    let (saved, given_ids) = store::load(&store_path)?;
     let catalog = Catalog::load(&dir.join("catalog.toml"))?;
     let history = history::open(&config.history, dir)?;
     let sources: Vec<Box<dyn Source>> = config.sources().iter().map(source::build).collect();
@@ -58,6 +58,12 @@ pub fn open_hub(config: &Config, dir: &Path) -> Result<(Hub, Vec<Box<dyn Source>
     let mut hub = Hub::new(states, Some(store_path), saved, catalog, history);
     // First, so notifications read back come before new ones.
     hub.use_log(&config.log, dir);
+    if !given_ids.is_empty() {
+        hub.note(&format!(
+            "Gave the locations IDs (the old devices.toml is devices.toml.bak): {}",
+            given_ids.join(", ")
+        ));
+    }
     hub.use_catalog_file(dir.join("catalog.toml"));
     hub.use_home(config.home.as_ref().map(|h| (h.latitude, h.longitude)));
     hub.use_images(dir.join(crate::images::IMAGES_DIR));

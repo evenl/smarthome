@@ -425,6 +425,10 @@ pub struct Naming {
     /// When adding a device: the location to put it in (empty = none). A
     /// name that isn't a location yet creates one.
     pub location: Option<String>,
+    /// When adding a location: the ID scripts will know it by, made from
+    /// the name until it is edited.
+    pub id: Option<String>,
+    pub id_edited: bool,
     /// The field being edited.
     pub field: NamingField,
     pub error: Option<String>,
@@ -436,6 +440,7 @@ pub struct Naming {
 pub enum NamingField {
     Name,
     Location,
+    Id,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -446,29 +451,51 @@ pub enum NamingTarget {
     Rename(String),
     /// A new location; then put the device with this ID in it.
     AddLocation { assign: Option<String> },
-    /// Renaming the location with this name.
+    /// Renaming the location with this ID.
     RenameLocation(LocationId),
+    /// Changing the ID of the location with this ID (the input is the ID).
+    SetLocationId(LocationId),
 }
 
 impl Naming {
     pub fn new(target: NamingTarget, input: String) -> Self {
         Self {
-            target,
             input,
             location: None,
+            id: target_is_add_location(&target).then(String::new),
+            id_edited: false,
             field: NamingField::Name,
             error: None,
             saving: false,
+            target,
         }
+    }
+
+    /// The fields, in the order Tab goes through them.
+    pub fn fields(&self) -> Vec<NamingField> {
+        let mut fields = vec![NamingField::Name];
+        if self.location.is_some() {
+            fields.push(NamingField::Location);
+        }
+        if self.id.is_some() {
+            fields.push(NamingField::Id);
+        }
+        fields
     }
 
     /// The device being named, if it is a device.
     pub fn device_id(&self) -> Option<&str> {
         match &self.target {
             NamingTarget::Add(id) | NamingTarget::Rename(id) => Some(id),
-            NamingTarget::AddLocation { .. } | NamingTarget::RenameLocation(_) => None,
+            NamingTarget::AddLocation { .. }
+            | NamingTarget::RenameLocation(_)
+            | NamingTarget::SetLocationId(_) => None,
         }
     }
+}
+
+fn target_is_add_location(target: &NamingTarget) -> bool {
+    matches!(target, NamingTarget::AddLocation { .. })
 }
 
 /// The "put this device in a location" list: entry 0 is "No location",
@@ -2584,7 +2611,8 @@ impl App {
             let label = |d: &SavedDevice| {
                 let location = d
                     .location
-                    .and_then(|l| self.locations.iter().find(|x| x.id == l));
+                    .as_ref()
+                    .and_then(|l| self.locations.iter().find(|x| &x.id == l));
                 match location {
                     Some(l) => format!("{}/{}", l.name, d.display_name()),
                     None => d.display_name().to_string(),
@@ -3073,12 +3101,17 @@ impl App {
         let Some(naming) = self.naming.as_mut() else {
             return;
         };
-        // Tab moves between the fields (when there is a location field).
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && naming.location.is_some() {
-            naming.field = match naming.field {
-                NamingField::Name => NamingField::Location,
-                NamingField::Location => NamingField::Name,
+        // Tab moves between the fields (when there are more than one).
+        let fields = naming.fields();
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && fields.len() > 1 {
+            let at = fields.iter().position(|f| *f == naming.field).unwrap_or(0);
+            let n = fields.len();
+            let next = if key.code == KeyCode::Tab {
+                at + 1
+            } else {
+                at + n - 1
             };
+            naming.field = fields[next % n];
             return;
         }
         // ↑↓ in the location field step through the locations (and none).
@@ -3103,25 +3136,57 @@ impl App {
             naming.error = None;
             return;
         }
-        let text = match naming.field {
+        let field = naming.field;
+        let text = match field {
             NamingField::Location => naming.location.get_or_insert_with(String::new),
+            NamingField::Id => naming.id.get_or_insert_with(String::new),
             NamingField::Name => &mut naming.input,
         };
-        match key.code {
-            KeyCode::Esc => self.naming = None,
-            _ if naming.saving => {}
-            KeyCode::Enter => self.finish_naming(),
-            KeyCode::Backspace => {
-                text.pop();
+        let edited = match key.code {
+            KeyCode::Esc => {
+                self.naming = None;
+                return;
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
+            _ if naming.saving => false,
+            KeyCode::Enter => {
+                self.finish_naming();
+                return;
+            }
+            KeyCode::Backspace => text.pop().is_some(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                text.clear();
+                true
+            }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && text.chars().count() < MAX_NAME_LEN =>
             {
                 text.push(c);
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if !edited {
+            return;
+        }
+        naming.error = None;
+        match field {
+            // An ID typed is kept; emptied, it follows the name again (as
+            // the name is next changed).
+            NamingField::Id => {
+                naming.id_edited = !naming.id.as_deref().unwrap_or_default().is_empty();
+                return;
+            }
+            NamingField::Name if !naming.id_edited && naming.id.is_some() => {}
+            _ => return,
+        }
+        if !naming.id_edited {
+            let name = naming.input.trim();
+            naming.id = Some(if name.is_empty() {
+                String::new()
+            } else {
+                crate::store::new_location_id(&self.locations, name)
+            });
         }
     }
 
@@ -3144,13 +3209,19 @@ impl App {
                 id: id.clone(),
                 name,
             },
+            // An ID made from the name is left to the daemon to make.
             NamingTarget::AddLocation { assign } => Request::AddLocation {
                 name,
+                id: naming.id.clone().filter(|_| naming.id_edited),
                 device: assign.clone(),
             },
             NamingTarget::RenameLocation(id) => Request::RenameLocation {
-                id: *id,
+                id: id.clone(),
                 new_name: name,
+            },
+            NamingTarget::SetLocationId(id) => Request::SetLocationId {
+                id: id.clone(),
+                new_id: name,
             },
         };
         let sent = self.send(request, Pending::Naming).is_some();
@@ -3245,7 +3316,9 @@ impl App {
         let node = self.nodes.get(&device.id);
         let key = match column {
             SortColumn::Name => Some(device.display_name().to_string()),
-            SortColumn::Location => self.location_name(device.location).map(str::to_string),
+            SortColumn::Location => self
+                .location_name(device.location.as_deref())
+                .map(str::to_string),
             SortColumn::Type => node
                 .map(|n| n.recognition.kind)
                 .filter(|k| *k != crate::catalog::DeviceKind::Unknown)
@@ -3443,7 +3516,8 @@ impl App {
         devices.sort_by_key(|d| {
             (
                 d.display_name().to_lowercase(),
-                self.location_name(d.location).map(str::to_lowercase),
+                self.location_name(d.location.as_deref())
+                    .map(str::to_lowercase),
             )
         });
         let devices: Vec<String> = devices.into_iter().map(|d| d.id.clone()).collect();
@@ -3934,11 +4008,33 @@ impl App {
     /// The location of a device of My devices.
     pub fn device_location(&self, id: &str) -> Option<&str> {
         let device = self.selected.iter().find(|d| d.id == id)?;
-        self.location_name(device.location)
+        self.location_name(device.location.as_deref())
+    }
+
+    /// The location a card names by its ID (ignoring case), or what's wrong:
+    /// a location's name written instead gets its ID.
+    pub fn card_location(&self, id: &str) -> Result<&Location, String> {
+        if let Some(l) = self
+            .locations
+            .iter()
+            .find(|l| l.id.eq_ignore_ascii_case(id))
+        {
+            return Ok(l);
+        }
+        Err(
+            match self
+                .locations
+                .iter()
+                .find(|l| l.name.eq_ignore_ascii_case(id.trim()))
+            {
+                Some(l) => format!("There is no location \"{id}\"; its ID is \"{}\"", l.id),
+                None => format!("There is no location \"{id}\""),
+            },
+        )
     }
 
     /// The name of a location, if it (still) exists.
-    pub fn location_name(&self, id: Option<LocationId>) -> Option<&str> {
+    pub fn location_name(&self, id: Option<&str>) -> Option<&str> {
         let id = id?;
         self.locations
             .iter()
@@ -4007,10 +4103,10 @@ impl App {
     // ----- Locations -----
 
     /// Devices of My devices in a location (`None`: in none).
-    pub fn devices_in(&self, location: Option<LocationId>) -> Vec<&SavedDevice> {
+    pub fn devices_in(&self, location: Option<&str>) -> Vec<&SavedDevice> {
         self.selected
             .iter()
-            .filter(|d| d.location == location)
+            .filter(|d| d.location.as_deref() == location)
             .collect()
     }
 
@@ -4035,18 +4131,26 @@ impl App {
             }
             KeyCode::Char('r') | KeyCode::Enter => {
                 if let Some(l) = self.selected_location() {
-                    let target = NamingTarget::RenameLocation(l.id);
+                    let target = NamingTarget::RenameLocation(l.id.clone());
                     self.naming = Some(Naming::new(target, l.name.clone()));
                 }
             }
+            KeyCode::Char('i') => {
+                if let Some(l) = self.selected_location() {
+                    let target = NamingTarget::SetLocationId(l.id.clone());
+                    self.naming = Some(Naming::new(target, l.id.clone()));
+                }
+            }
             KeyCode::Char('d') | KeyCode::Delete => {
-                let Some((id, name)) = self.selected_location().map(|l| (l.id, l.name.clone()))
+                let Some((id, name)) = self
+                    .selected_location()
+                    .map(|l| (l.id.clone(), l.name.clone()))
                 else {
                     return;
                 };
-                let count = self.devices_in(Some(id)).len();
+                let count = self.devices_in(Some(&id)).len();
                 // Ask once more when devices would lose their location.
-                if count > 0 && confirm != Some(Confirm::Location(id)) {
+                if count > 0 && confirm != Some(Confirm::Location(id.clone())) {
                     self.notice = Some(format!(
                         "{name} has {count} device{}; press d again to remove it",
                         if count == 1 { "" } else { "s" }
@@ -4068,7 +4172,8 @@ impl App {
         // Start at the device's current location.
         let current = device
             .location
-            .and_then(|l| self.locations.iter().position(|x| x.id == l))
+            .as_ref()
+            .and_then(|l| self.locations.iter().position(|x| &x.id == l))
             .map_or(0, |i| i + 1);
         self.picker = Some(Picker {
             device_id: device.id.clone(),
@@ -4105,7 +4210,7 @@ impl App {
             .index
             .checked_sub(1)
             .and_then(|i| self.locations.get(i))
-            .map(|l| l.id);
+            .map(|l| l.id.clone());
         self.send(
             Request::SetLocation {
                 id: picker.device_id,
@@ -4207,9 +4312,46 @@ mod tests {
             .find(|l| l.name == name)
             .unwrap()
             .id
+            .clone()
     }
     use crate::protocol::Request;
     use crate::testkit::Harness;
+
+    #[test]
+    fn a_new_location_gets_an_id_from_its_name_or_the_one_typed() {
+        let mut t = Harness::new();
+        t.app.screen = Screen::Locations;
+        t.key(KeyCode::Char('a'));
+        t.type_text("Bad 1.etg");
+        let naming = t.app.naming.as_ref().unwrap();
+        assert_eq!(naming.id.as_deref(), Some("bad_1_etg"));
+        assert_eq!(naming.fields(), [NamingField::Name, NamingField::Id]);
+        // Typed, the ID stays when the name changes.
+        t.key(KeyCode::Tab);
+        for _ in 0.."bad_1_etg".len() {
+            t.key(KeyCode::Backspace);
+        }
+        t.type_text("bath");
+        t.key(KeyCode::Tab);
+        t.type_text("!");
+        let naming = t.app.naming.as_ref().unwrap();
+        assert_eq!(
+            (naming.input.as_str(), naming.id.as_deref()),
+            ("Bad 1.etg!", Some("bath"))
+        );
+        t.key(KeyCode::Enter);
+        t.pump();
+        assert_eq!(t.app.locations[0].id, "bath");
+        assert_eq!(t.app.locations[0].name, "Bad 1.etg!");
+
+        // i changes the ID of the selected location.
+        t.app.locations_index = 0;
+        t.key(KeyCode::Char('i'));
+        t.key(KeyCode::Char('1'));
+        t.key(KeyCode::Enter);
+        t.pump();
+        assert_eq!(t.app.locations[0].id, "bath1");
+    }
 
     #[test]
     fn starts_in_menu_with_available_devices_first() {
@@ -4744,7 +4886,7 @@ mod tests {
         t.key(KeyCode::Enter);
         assert!(t.app.picker.is_none());
         assert_eq!(
-            t.app.location_name(t.app.selected[0].location),
+            t.app.location_name(t.app.selected[0].location.as_deref()),
             Some("Kitchen")
         );
         assert_eq!(t.app.notice.as_deref(), Some("home/a is in Kitchen"));
@@ -4762,7 +4904,7 @@ mod tests {
         t.key(KeyCode::Enter);
         assert_eq!(t.app.locations.len(), 2);
         assert_eq!(
-            t.app.location_name(t.app.selected[1].location),
+            t.app.location_name(t.app.selected[1].location.as_deref()),
             Some("Garage")
         );
 
@@ -4821,7 +4963,7 @@ mod tests {
         t.type_text("Kitchen & dining");
         t.key(KeyCode::Enter);
         assert_eq!(
-            t.app.location_name(t.app.selected[0].location),
+            t.app.location_name(t.app.selected[0].location.as_deref()),
             Some("Kitchen & dining")
         );
 
@@ -4880,6 +5022,7 @@ mod tests {
         assert_eq!(t.app.my_device().unwrap().display_name(), "Mid");
         t.hub
             .request(Request::AddLocation {
+                id: None,
                 name: "Attic".into(),
                 device: None,
             })
@@ -4958,12 +5101,14 @@ mod tests {
         }
         t.hub
             .request(Request::AddLocation {
+                id: None,
                 name: "Kitchen".into(),
                 device: None,
             })
             .unwrap();
         t.hub
             .request(Request::AddLocation {
+                id: None,
                 name: "Hall".into(),
                 device: None,
             })
@@ -5000,7 +5145,7 @@ mod tests {
         t.key(KeyCode::Enter);
         assert!(t.app.naming.is_none());
         assert_eq!(
-            t.app.location_name(t.app.selected[0].location),
+            t.app.location_name(t.app.selected[0].location.as_deref()),
             Some("Kitchen")
         );
         assert_eq!(t.app.notice.as_deref(), Some("Added Lamp in Kitchen"));
@@ -5029,7 +5174,7 @@ mod tests {
         assert!(t.app.naming.is_none());
         assert_eq!(t.app.locations.len(), 3);
         assert_eq!(
-            t.app.location_name(t.app.selected[1].location),
+            t.app.location_name(t.app.selected[1].location.as_deref()),
             Some("Attic")
         );
 
@@ -5155,6 +5300,7 @@ mod tests {
             .unwrap();
         t.hub
             .request(Request::AddLocation {
+                id: None,
                 name: "Hall".into(),
                 device: None,
             })

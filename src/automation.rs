@@ -608,29 +608,8 @@ pub enum DashItem {
     Flow(Vec<usize>),
 }
 
-/// An ID like `text`, for messages: lower case, letters and digits, with
-/// `_` for the rest (e.g. "Bad i første etg" → "bad_i_forste_etg").
 fn suggested_id(text: &str) -> String {
-    let mut id = String::new();
-    for c in text.trim().chars().flat_map(char::to_lowercase) {
-        let plain = match c {
-            'æ' | 'ä' => "ae",
-            'ø' | 'ö' => "o",
-            'å' | 'à' | 'á' | 'â' => "a",
-            'é' | 'è' | 'ê' | 'ë' => "e",
-            'ü' | 'ú' => "u",
-            _ => "",
-        };
-        if c.is_ascii_alphanumeric() {
-            id.push(c);
-        } else if !plain.is_empty() {
-            id.push_str(plain);
-        } else if !id.ends_with('_') {
-            id.push('_');
-        }
-    }
-    let id = id.trim_matches('_').to_string();
-    if id.is_empty() { "card".into() } else { id }
+    crate::ids::suggested(text, "card")
 }
 
 /// `dashboard(...)`, `row(...)` and `column(...)` as written: card IDs.
@@ -1909,10 +1888,7 @@ impl FileRules {
         if name.is_empty() {
             return Err("A card has no ID".into());
         }
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        {
+        if !crate::ids::valid(name) {
             return Err(format!(
                 "Card \"{name}\": an ID uses letters, digits, _ and -; give it a title for \
                  the rest, e.g. card(\"{}\", #{{ title: \"{name}\", ... }})",

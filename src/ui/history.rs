@@ -262,7 +262,7 @@ pub fn draw_devices(f: &mut Frame, app: &App, index: usize) {
     f.render_widget(Clear, area);
     let items = devices.iter().map(|d| {
         let location = app
-            .location_name(d.location)
+            .location_name(d.location.as_deref())
             .map(|l| format!("  {l}"))
             .unwrap_or_default();
         ListItem::new(Line::from(vec![

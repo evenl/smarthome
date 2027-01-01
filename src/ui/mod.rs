@@ -60,7 +60,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
 /// The "name this device" dialog, drawn on top of the current screen.
 fn draw_naming(f: &mut Frame, app: &App, naming: &Naming) {
-    let height = if naming.location.is_some() { 10 } else { 8 };
+    let height = 6 + 2 * naming.fields().len() as u16;
     let [area] = Layout::vertical([Constraint::Length(height)])
         .flex(Flex::Center)
         .areas(f.area());
@@ -72,6 +72,7 @@ fn draw_naming(f: &mut Frame, app: &App, naming: &Naming) {
         NamingTarget::Rename(_) => " Rename device ",
         NamingTarget::AddLocation { .. } => " New location ",
         NamingTarget::RenameLocation(_) => " Rename location ",
+        NamingTarget::SetLocationId(_) => " Change location ID ",
     };
     let first = match &naming.target {
         NamingTarget::Add(id) | NamingTarget::Rename(id) => {
@@ -102,10 +103,16 @@ fn draw_naming(f: &mut Frame, app: &App, naming: &Naming) {
         }
         NamingTarget::RenameLocation(id) => Line::from(vec![
             Span::raw("Now       ").dim(),
-            Span::raw(app.location_name(Some(*id)).unwrap_or_default().to_string()),
+            Span::raw(app.location_name(Some(id)).unwrap_or_default().to_string()),
+            Span::raw(format!(" · {id}")).dim(),
+        ]),
+        NamingTarget::SetLocationId(id) => Line::from(vec![
+            Span::raw("Location  ").dim(),
+            Span::raw(app.location_name(Some(id)).unwrap_or_default().to_string()),
+            Span::raw(" · scripts' cards use the ID").dim(),
         ]),
     };
-    let hint = if naming.location.is_some() {
+    let hint = if naming.fields().len() > 1 {
         "Tab next field · Enter save · Esc cancel · Ctrl+U clear"
     } else if naming.device_id().is_some() {
         "Enter save · Esc cancel · Ctrl+U clear · empty = no name"
@@ -132,11 +139,15 @@ fn draw_naming(f: &mut Frame, app: &App, naming: &Naming) {
             note,
         ])
     };
+    let label = match naming.target {
+        NamingTarget::SetLocationId(_) => "ID",
+        _ => "Name",
+    };
     let mut lines = vec![
         first,
         Line::raw(""),
         field(
-            "Name",
+            label,
             &naming.input,
             naming.field == NamingField::Name,
             Span::raw(""),
@@ -166,9 +177,21 @@ fn draw_naming(f: &mut Frame, app: &App, naming: &Naming) {
         };
         lines.push(Line::raw(help).dim());
     }
+    if let Some(id) = &naming.id {
+        let editing = naming.field == NamingField::Id;
+        let note = if naming.id_edited || id.is_empty() {
+            Span::raw("")
+        } else {
+            Span::raw(" (from the name)").dim()
+        };
+        lines.push(field("ID", id, editing, note));
+        lines.push(Line::raw("          what scripts call it: letters, digits, _ and -").dim());
+    }
     lines.extend([error, Line::raw(hint).dim()]);
     f.render_widget(Clear, area);
-    f.render_widget(Paragraph::new(lines).block(block(title.into(), true)), area);
+    // (A long error wraps onto the spare line above the hint.)
+    let text = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+    f.render_widget(text.block(block(title.into(), true)), area);
 }
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
@@ -363,7 +386,7 @@ pub(crate) fn details(
         info.push(("Product".into(), Span::raw(product.clone())));
     }
     if let Some(saved) = saved {
-        let location = match app.location_name(saved.location) {
+        let location = match app.location_name(saved.location.as_deref()) {
             Some(l) => Span::raw(l.to_string()),
             None => Span::raw("none (press l to set)").dim(),
         };

@@ -161,7 +161,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App, block: Block<'static>) {
             Cell::from(super::status_icon(node)),
             Cell::from(d.display_name().to_string()),
             Cell::from(
-                app.location_name(d.location)
+                app.location_name(d.location.as_deref())
                     .unwrap_or_default()
                     .to_string(),
             )
@@ -231,6 +231,7 @@ mod tests {
         t.message("zigbee2mqtt/hall_pir", br#"{"occupancy":false}"#);
         t.hub
             .request(Request::AddLocation {
+                id: None,
                 name: "Hall".into(),
                 device: None,
             })

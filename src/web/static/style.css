@@ -189,6 +189,8 @@ nav.subtabs a.active { color: var(--text); background: #2a3340; }
 .details .actions .current { font-weight: 600; }
 .actions .spacer, .head .spacer { flex: 1; }
 input.name { width: 200px; }
+input.location-id { width: 120px; font-family: monospace; }
+code.location-id { color: var(--dim, #888); margin-left: 8px; }
 button.danger { color: var(--red); }
 button.danger:hover { background: #3a2a2e; }
 .details .add { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; padding: 12px 14px 0; }

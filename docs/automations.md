@@ -407,7 +407,7 @@ variable("level", #{ initial: 60, min: 0, max: 100, step: 10 });
 card("living", #{
     title: "Living room",
     description: "Downstairs",
-    location: "Living room",       // also list this location's devices
+    location: "living_room",       // also list this location's devices (its ID)
     widgets: [
         toggle("Guests", variable("guests")),
         selector("Mode", variable("mode")),
@@ -444,8 +444,9 @@ rule("Movie light", #{
 in all files, ignoring case. `dashboard(...)` and the messages use it.
 
 **Card fields:** `title` (what the Dashboard shows; else the ID; titles
-needn't be unique), `widgets` (a list), `location` (the name of a location in
-My devices) and `description`. A card needs widgets or a location.
+needn't be unique), `widgets` (a list), `location` (the ID of a location in
+My devices, shown in Locations; renaming the location doesn't change it) and
+`description`. A card needs widgets or a location.
 
 ### Layout and options
 

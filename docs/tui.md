@@ -111,13 +111,14 @@ one's details and values.
 
 ### Locations
 
-Your places (rooms, areas) with the devices in each. "No location" lists the
-rest.
+Your places (rooms, areas) with their IDs and the devices in each. "No
+location" lists the rest.
 
 | Key | |
 |---|---|
-| `a` | Add |
-| `r` / `Enter` | Rename |
+| `a` | Add: a name, and the ID scripts use (made from the name; `Tab` to type your own) |
+| `r` / `Enter` | Rename; the ID stays |
+| `i` | Change the ID. Refused while a card uses it: change the script first. |
 | `d` / `Del` | Remove. Its devices are left without a location; with devices in it, press twice. |
 
 ## Monitors
