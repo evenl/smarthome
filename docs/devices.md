@@ -48,6 +48,7 @@ handles it.
 | `zigbee2mqtt` | `zigbee2mqtt/bridge/devices`, `zigbee2mqtt/<name>[/availability]` | `z2m:<name>` |
 | `tasmota` | `tasmota/discovery/<mac>/config`, `tele/<t>/...`, `stat/<t>/...` | `tasmota:<t>` |
 | `shelly` | Gen1 `shellies/<model>-<id>/...`; Gen2+ `<model>-<12 hex>/...` | `shelly:<model>-<id>` |
+| `teslamate` | `teslamate/[<namespace>/]cars/<id>/...` ([TeslaMate](#teslamate)) | `teslamate:<id>` |
 | `plain` | anything else: the first two topic levels, e.g. `home/sensor1/temp` | `plain:home/sensor1` |
 
 - **Choosing detectors:** all are on by default. To use only some, list them:
@@ -84,6 +85,77 @@ prefix keeps it the same device: name, location, history. The model
   from the notifications on `events/rpc`. A button press becomes
   `input:0.event = single_push`. RPC traffic, `<prefix>/command/...` and the
   debug log are not values.
+
+### TeslaMate
+
+[TeslaMate](https://docs.teslamate.org) logs Tesla cars and publishes their
+status over MQTT. Pointed at your broker, each car becomes a device,
+`teslamate:1` (with `MQTT_NAMESPACE`: `teslamate:<namespace>/1`), of kind
+`car`, named after the car.
+
+- **Values:** every topic, e.g. `battery_level`, `est_battery_range_km`,
+  `plugged_in`, `charging_state`, `state` (online, asleep, charging,
+  driving, …), `locked`, `inside_temp`, `odometer`, `geofence` (a TeslaMate
+  geofence such as "Home"), `location.latitude`/`location.longitude` and
+  `active_route.…`. The catalog gives their units; distances are in km.
+- **Info:** the car's name, model ("Model Y"), trim, colour, VIN and software
+  version are shown in its details, not as values.
+- **Online** unless `state` is `offline`; asleep counts as online.
+- **Empty messages** clear a value: speed and gear show "—" while the car is
+  off.
+- **History:** battery, ranges, state, charging, plugged in, locked, doors,
+  windows, temperatures, odometer and geofence are recorded. Speed, power,
+  heading, location and the charger's current and voltage aren't.
+- TeslaMate keeps its messages on the broker (retained), so the car shows
+  up in Available devices as soon as TeslaMate has run once.
+
+Running TeslaMate for smarthome needs only TeslaMate and its database, not
+Grafana or a broker of its own. A minimal `docker-compose.yml`, following
+TeslaMate's own (check its docs for the current versions):
+
+```yaml
+services:
+  teslamate:
+    image: teslamate/teslamate:latest
+    restart: always
+    environment:
+      - ENCRYPTION_KEY=...          # a long random text; keeps your Tesla tokens safe
+      - DATABASE_USER=teslamate
+      - DATABASE_PASS=...
+      - DATABASE_NAME=teslamate
+      - DATABASE_HOST=database
+      - MQTT_HOST=192.168.1.10      # your broker
+      # - MQTT_USERNAME=...
+      # - MQTT_PASSWORD=...
+    ports:
+      - 4000:4000                   # TeslaMate's page: log in to Tesla, geofences
+    cap_drop:
+      - all
+  database:
+    image: postgres:17
+    restart: always
+    environment:
+      - POSTGRES_USER=teslamate
+      - POSTGRES_PASSWORD=...
+      - POSTGRES_DB=teslamate
+    volumes:
+      - teslamate-db:/var/lib/postgresql/data
+volumes:
+  teslamate-db:
+```
+
+Then open port 4000 and log in with your Tesla account. TeslaMate uses
+Tesla's owner API, which Tesla doesn't document and could change; TeslaMate's
+updates follow such changes.
+
+```rust
+rule("Car needs charging", #{
+    inputs: #{ b: value("teslamate:1", "battery_level"), p: value("teslamate:1", "plugged_in"),
+               at: value("teslamate:1", "geofence"), t: clock() },
+    when: |i| i.b < 40 && !i.p && i.at == "Home" && i.t.hour >= 20,
+    notify: |i| `The car is at ${i.b} % and not plugged in`,
+});
+```
 
 ### Weather forecast
 

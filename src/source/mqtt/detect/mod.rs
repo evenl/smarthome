@@ -15,6 +15,7 @@
 mod plain;
 mod shelly;
 mod tasmota;
+mod teslamate;
 mod z2m;
 
 use anyhow::{Result, bail};
@@ -25,7 +26,7 @@ use crate::node::Protocol;
 pub use shelly::is_shelly_gen2;
 
 /// The detectors, in the order they are asked.
-pub const NAMES: [&str; 4] = ["zigbee2mqtt", "tasmota", "shelly", "plain"];
+pub const NAMES: [&str; 5] = ["zigbee2mqtt", "tasmota", "shelly", "teslamate", "plain"];
 
 /// An MQTT message a detector wants to send (to ask devices who they are).
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +90,9 @@ impl Detectors {
         }
         if wanted("shelly") {
             all.push(Box::new(shelly::Shelly::new()));
+        }
+        if wanted("teslamate") {
+            all.push(Box::new(teslamate::Teslamate));
         }
         if wanted("plain") {
             all.push(Box::new(plain::Plain));
@@ -191,6 +195,10 @@ mod tests {
         assert_eq!(
             id("shellies/shelly1-ABC123/relay/0").as_deref(),
             Some("shelly:shelly1-ABC123")
+        );
+        assert_eq!(
+            id("teslamate/cars/1/battery_level").as_deref(),
+            Some("teslamate:1")
         );
         assert_eq!(id("home/a/b").as_deref(), Some("plain:home/a"));
         assert_eq!(id("/"), None);

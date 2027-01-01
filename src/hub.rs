@@ -3044,6 +3044,11 @@ impl Hub {
             .nodes
             .entry(update.id.clone())
             .or_insert_with(|| Node::new(update.id, update.name, update.protocol));
+        // Its own name, when it says (a TeslaMate car's display_name can
+        // come after its other values).
+        if let Some((_, name)) = update.info.iter().find(|(k, _)| k == "display_name") {
+            node.name = name.clone();
+        }
         node.source = source_name.to_string();
         let before = (node.recognition.clone(), node.info.clone());
         let new_origin = match &update.origin {
@@ -7266,5 +7271,37 @@ pub(crate) mod tests {
         assert_eq!(logged(&h), 2, "not again while it lasts");
         assert!(state(&h, 1).error.unwrap().contains("lamp_on.svg or .png"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn teslamate_cars_are_recognized_and_named() {
+        use crate::catalog::DeviceKind;
+        let mut h = hub();
+        // Retained messages come in any order: the name may come last.
+        h.mqtt("teslamate/cars/1/battery_level", b"81");
+        h.mqtt("teslamate/cars/1/speed", b"");
+        h.mqtt(
+            "teslamate/cars/1/location",
+            br#"{"latitude": 59.9, "longitude": 10.7}"#,
+        );
+        h.mqtt("teslamate/cars/1/model", b"Y");
+        h.mqtt("teslamate/cars/1/state", b"asleep");
+        assert_eq!(h.nodes["teslamate:1"].name, "Tesla 1");
+        h.mqtt("teslamate/cars/1/display_name", b"Lyn");
+        let car = &h.nodes["teslamate:1"];
+        assert_eq!(car.name, "Lyn");
+        assert_eq!(car.recognition.kind, DeviceKind::Car);
+        assert_eq!(car.info["car"], "Model Y");
+        assert_eq!(car.online, Some(true));
+        assert_eq!(car.properties["battery_level"].value, Value::Number(81.0));
+        assert_eq!(
+            car.properties["location.latitude"].value,
+            Value::Number(59.9)
+        );
+        assert!(car.recognition.records("battery_level"));
+        assert!(!car.recognition.records("speed"));
+        assert!(!car.recognition.records("location.latitude"));
+        h.mqtt("teslamate/cars/1/state", b"offline");
+        assert_eq!(h.nodes["teslamate:1"].online, Some(false));
     }
 }

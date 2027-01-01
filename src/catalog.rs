@@ -33,6 +33,7 @@ pub enum DeviceKind {
     Remote,
     Repeater,
     Weather,
+    Car,
     #[default]
     Unknown,
 }
@@ -60,6 +61,7 @@ impl DeviceKind {
             DeviceKind::Remote => "remote",
             DeviceKind::Repeater => "repeater",
             DeviceKind::Weather => "weather",
+            DeviceKind::Car => "car",
             DeviceKind::Unknown => "?",
         }
     }
@@ -79,6 +81,7 @@ impl fmt::Display for DeviceKind {
             DeviceKind::Remote => "Remote / button",
             DeviceKind::Repeater => "Repeater",
             DeviceKind::Weather => "Weather forecast",
+            DeviceKind::Car => "Car",
             DeviceKind::Unknown => "Unknown",
         })
     }

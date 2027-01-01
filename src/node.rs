@@ -22,6 +22,8 @@ pub enum Protocol {
     Plain,
     /// A weather forecast from MET Norway.
     Metno,
+    /// A Tesla car, from TeslaMate (`teslamate/cars/<id>/...`).
+    Teslamate,
 }
 
 impl Protocol {
@@ -33,6 +35,7 @@ impl Protocol {
             Protocol::Shelly => "shelly",
             Protocol::Plain => "plain",
             Protocol::Metno => "metno",
+            Protocol::Teslamate => "teslamate",
         }
     }
 
@@ -44,6 +47,7 @@ impl Protocol {
             Protocol::Shelly => "shelly",
             Protocol::Plain => "plain",
             Protocol::Metno => "metno",
+            Protocol::Teslamate => "teslamate",
         }
     }
 }

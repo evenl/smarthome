@@ -11,7 +11,7 @@ host = "192.168.1.10"
 # username = "user"        # optional login
 # password = "secret"      # optional, requires username
 # zigbee2mqtt_base = "zigbee2mqtt"  # base topic used by Zigbee2MQTT
-# detectors = ["zigbee2mqtt", "tasmota", "shelly", "plain"]  # default: all
+# detectors = ["zigbee2mqtt", "tasmota", "shelly", "teslamate", "plain"]  # default: all
 
 # The weather forecast from MET Norway (yr.no's), as the device metno:<name>.
 # [[source]]
