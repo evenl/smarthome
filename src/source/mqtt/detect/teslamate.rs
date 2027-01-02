@@ -73,8 +73,14 @@ impl Detector for Teslamate {
             u.info.push(info);
             return Some(vec![u]);
         }
-        if key == "state" {
-            u.online = Some(!text.eq_ignore_ascii_case("offline"));
+        // Online while TeslaMate can log the car, whatever the car does: a
+        // car Tesla can't reach (state "offline") is no fault of the device.
+        if key == "healthy" {
+            u.online = match text.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
         }
         u.values = match key {
             // {"latitude": …, "longitude": …} → location.latitude, …
@@ -155,10 +161,17 @@ mod tests {
     }
 
     #[test]
-    fn state_says_whether_it_is_online() {
-        assert_eq!(one("teslamate/cars/1/state", "asleep").online, Some(true));
-        assert_eq!(one("teslamate/cars/1/state", "charging").online, Some(true));
-        assert_eq!(one("teslamate/cars/1/state", "offline").online, Some(false));
+    fn healthy_says_whether_it_is_online() {
+        assert_eq!(one("teslamate/cars/1/healthy", "true").online, Some(true));
+        assert_eq!(one("teslamate/cars/1/healthy", "false").online, Some(false));
+        assert_eq!(one("teslamate/cars/1/healthy", "").online, None);
+        // The car's state is only a value: unreachable isn't offline.
+        let u = one("teslamate/cars/1/state", "offline");
+        assert_eq!(u.online, None);
+        assert_eq!(
+            u.values,
+            vec![("state".into(), Value::Text("offline".into()))]
+        );
         assert_eq!(one("teslamate/cars/1/battery_level", "50").online, None);
     }
 

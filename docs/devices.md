@@ -100,7 +100,11 @@ status over MQTT. Pointed at your broker, each car becomes a device,
   `active_route.…`. The catalog gives their units; distances are in km.
 - **Info:** the car's name, model ("Model Y"), trim, colour, VIN and software
   version are shown in its details, not as values.
-- **Online** unless `state` is `offline`; asleep counts as online.
+- **Online** while TeslaMate reports `healthy` as true: it is logging the
+  car, whether the car drives, sleeps or can't be reached (`state` is
+  `offline`, a value like any other). `healthy` false, e.g. when Tesla
+  refuses TeslaMate's tokens, makes it offline. If TeslaMate itself stops,
+  its last `healthy` stays on the broker.
 - **Empty messages** clear a value: speed and gear show "—" while the car is
   off.
 - **History:** battery, ranges, state, charging, plugged in, locked, doors,

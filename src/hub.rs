@@ -7401,6 +7401,7 @@ pub(crate) mod tests {
         );
         h.mqtt("teslamate/cars/1/model", b"Y");
         h.mqtt("teslamate/cars/1/state", b"asleep");
+        h.mqtt("teslamate/cars/1/healthy", b"true");
         assert_eq!(h.nodes["teslamate:1"].name, "Tesla 1");
         h.mqtt("teslamate/cars/1/display_name", b"Lyn");
         let car = &h.nodes["teslamate:1"];
@@ -7416,7 +7417,11 @@ pub(crate) mod tests {
         assert!(car.recognition.records("battery_level"));
         assert!(!car.recognition.records("speed"));
         assert!(!car.recognition.records("location.latitude"));
+        // A car Tesla can't reach is still logged: online. TeslaMate not
+        // able to log it is what makes it offline.
         h.mqtt("teslamate/cars/1/state", b"offline");
+        assert_eq!(h.nodes["teslamate:1"].online, Some(true));
+        h.mqtt("teslamate/cars/1/healthy", b"false");
         assert_eq!(h.nodes["teslamate:1"].online, Some(false));
     }
 
